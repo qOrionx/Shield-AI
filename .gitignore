@@ -12,10 +12,10 @@ local.properties
 *.ap_
 *.dex
 
-# Built native Go/JNI libraries (rebuild with core-go/build_android.sh)
+# Built native Go/JNI libraries (rebuild with core-rs/build_android.sh)
 app/src/main/jniLibs/**/*.so
-core-go/*.so
-core-go/*.h
+core-rs/engine*/
+core-rs/target/
 
 # Secrets & signing
 *.jks
@@ -29,3 +29,4 @@ core-go/*.h
 *.iml
 .DS_Store
 *~
+core-rs/engine

@@ -1,0 +1,39 @@
+[package]
+name = "avtoshield-core"
+version = "2.0.0"
+edition = "2021"
+publish = false
+description = "Shield AI core: routing, failover, DNS and DPI bypass on top of xray-rust"
+
+[lib]
+name = "avtoshield"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.23.1"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+gotatun = { package = "xray-gotatun", path = "engine/vendor/gotatun", version = "=0.9.101", default-features = false, features = ["ring", "device"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.53.3", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+xray-config = { path = "engine/crates/xray-config" }
+xray-core-rs = { path = "engine/crates/xray-core-rs" }
+xray-routing = { path = "engine/crates/xray-routing" }
+xray-tun = { path = "engine/crates/xray-tun" }
+xray-transport = { path = "engine/crates/xray-transport" }
+
+[dev-dependencies]
+tokio = { version = "1.53.3", features = ["test-util"] }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "unwind"
+strip = "symbols"
+
+[workspace]
+exclude = ["engine"]

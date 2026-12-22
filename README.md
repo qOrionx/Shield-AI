@@ -1,37 +1,99 @@
-# Щит AI
+<p align="center"><img src="docs/hero.jpg" alt="Щит AI: VPN, который сам находит рабочий сервер. Главный экран и настройки приложения" width="100%"></p>
 
-Форк [АвтоЩита](https://github.com/gtx225/AvtoShield) от gtx225. Ставится рядом с оригиналом (`ru.avtoshield.vpn.plus`) и развивается отдельно; удачное предлагается обратно в оригинал.
+<p align="center">
+  <img src="https://img.shields.io/badge/Android-10%2B-34D399?logo=android&logoColor=white&labelColor=0D1117" alt="Android 10+">
+  <img src="https://img.shields.io/badge/ядро-Rust-34D399?logo=rust&logoColor=white&labelColor=0D1117" alt="Ядро на Rust">
+  <img src="https://img.shields.io/badge/интерфейс-Compose-34D399?logo=jetpackcompose&logoColor=white&labelColor=0D1117" alt="Интерфейс на Compose">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/лицензия-MIT-34D399?labelColor=0D1117" alt="Лицензия MIT"></a>
+</p>
 
-Что добавлено:
+<p align="center">
+  Форк <a href="https://github.com/gtx225/AvtoShield">АвтоЩита</a> от <a href="https://github.com/gtx225">gtx225</a>.<br>
+  Ставится рядом с оригиналом, удачное предлагается обратно.
+</p>
 
-- **Мгновенная замена сервера.** Если сервер молчит, тот же запрос повторяется через запасной, приложение видит одно соединение (`core-go/pkg/tun/failover.go`).
-- **Поиск рабочих серверов среди сотен** с учётом оператора, белых списков и мостов (`brain/ServerHunter.kt`, `brain/ServerHealth.kt`).
-- **Выбор самого быстрого сервера**: раз в несколько часов сравниваются все серверы, а пока открывается страница, соединения с сервером готовятся заранее (`core-go/pkg/xray/warm.go`).
-- **Подбор диапазона LTE** на телефонах MediaTek с root: приложение пробует все диапазоны модема и оставляет самый быстрый (`engine/ModemTuner.kt`, скрипт для Magisk в `extras/modem/modem.sh`).
-- **Подписки с окончившимся сроком** остаются в списке, не мешают остальным и возвращаются после продления.
-- **Российские сайты и приложения идут напрямую.** Если сайт напрямую не отвечает, его запрос уходит через сервер, по каждому сайту отдельно (`core-go/pkg/tun/direct.go`).
-- **Прозрачный режим (root).** Android не видит VPN: помощник на C создаёт обычный сетевой интерфейс и правила маршрутизации, а после остановки убирает их и закрывает старые соединения (`app/src/main/native/roottun.c`, `vpn/RootTunnel.kt`).
-- **Виджет** с кнопкой, сервером, временем, скоростью и трафиком; одиннадцать раскладок под любой размер, содержимое настраивается (`widget/`).
-- **Добавление подписки** через «Поделиться» или из буфера обмена (`subscription/SharedText.kt`).
-- **Понятные ответы вместо пустого списка:** лимит устройств, неверная ссылка и недоступный сайт провайдера называются прямо, а та же ссылка, добавленная заново, остаётся тем же устройством (`subscription/SubscriptionFetcher.kt`).
-- **Меньше пробуждений процессора:** большие пакеты, общий поток DNS, спокойный планировщик Go (`core-go/build_android.sh`).
+## Чем отличается
 
-Сборка этой версии: `./gradlew testDebugUnitTest assembleRelease -PpersonalApp`. Она подписывается отладочным ключом того компьютера, где собрана.
+| | |
+|---|---|
+| 🔁 **Замена сервера на лету** | Сервер замолчал — тот же запрос уходит через запасной. Приложение видит одно соединение. |
+| 🔎 **Поиск среди сотен серверов** | Учитываются оператор, белые списки и мосты. Самый быстрый выбирается сам. |
+| 🇷🇺 **Российское — напрямую** | Сайты и приложения из РФ идут мимо VPN. Если сайт напрямую молчит, только он уходит через сервер. |
+| 👻 **Прозрачный режим** | С root Android не видит VPN: ни значка, ни предупреждений в приложениях. |
+| 📱 **Виджет** | Кнопка, сервер, время, скорость и трафик. Одиннадцать раскладок под любой размер. |
+| 📶 **Подбор диапазона LTE** | На MediaTek с root приложение пробует все диапазоны модема и оставляет самый быстрый. |
+| 👨‍👩‍👧 **Подписки без головной боли** | Добавление через «Поделиться», понятные ответы провайдера, закончившаяся подписка не мешает остальным. |
 
-Проверено на одном телефоне: TECNO Pova 4, LineageOS 23.2 (Android 16).
+## Новое ядро на Rust
 
----
+Прежнее ядро на Go переписано поверх [xray-rust](https://github.com/aimalygin/xray-rust): маршруты, замена серверов, DNS, обход DPI и раздача VPN.
 
-# АвтоЩит (`ru.avtoshield.vpn`)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/bench-dark.svg">
+  <img src="docs/bench-light.svg" alt="Go против Rust: 120 МБ — 6,7 и 4,0 с процессора; 40 страниц — 1,6 и 1,0 с; память в покое — 37 и 17 МБ; память при падающих серверах — 60 и 20 МБ" width="760">
+</picture>
 
-Автономный Android-клиент раздельной маршрутизации трафика (Android 10+, `arm64-v8a`) с **индивидуальным подбором сервера для каждого приложения**, автодетектом **режима WL (БС)**, встроенной **per-domain TLS-адаптацией** (без root) и опциональной поддержкой **ядерного `nfqws`** при наличии root.
+Скорость загрузки, время открытия сайтов и скорость замены сервера у ядер одинаковые: выигрыш в процессоре и памяти, то есть в батарее.
 
-> **Ранняя альфа-версия (`v0.1.2-alpha`):** скачать готовый APK (`arm64-v8a`, `debug`) можно на странице **[Releases](https://github.com/gtx225/AvtoShield/releases/tag/v0.1.2-alpha)**. Проект активно дорабатывается.
+<details>
+<summary>Как измерялось</summary>
 
-## Ключевые возможности
+Один телефон (TECNO Pova 4, Helio G99, Android 16), один сервер VLESS Reality Vision в локальной сети, ядра по очереди, каждое в отдельном процессе без интерфейса приложения. Процессор — время ядра и системы на процесс, память — `VmRSS`. Первые три строки — среднее двух прогонов, последняя — замер после серии отказов из таблицы ниже.
+
+</details>
+
+## Когда серверы падают
+
+Проверено на телефоне: рабочие серверы нарочно останавливались посреди работы.
+
+| Что случилось | Что почувствует приложение |
+|---|---|
+| Сервер замолчал | первые две страницы за 1–3 с, дальше обычные 50 мс |
+| Сервер отказывает в соединении | ничего: замена сразу |
+| Молчат два сервера из трёх, полминуты подряд | открылись все соединения до единого, половина — быстрее 0,5 с |
+| Молчат все серверы | ошибка через 12 с, а не вечное ожидание; после оживления всё открывается сразу |
+| Сервер замер на 4 с посреди загрузки 60 МБ | загрузка доходит до конца |
+| Wi‑Fi сменился на мобильную сеть | старые соединения закрываются сразу, новые открываются через несколько секунд |
+
+Ещё 49 видов серверов проверены загрузкой файла и UDP против настоящего Xray: VLESS, VMess, Trojan, Shadowsocks поверх TCP, WebSocket, gRPC, XHTTP, HTTPUpgrade, с TLS и Reality.
+
+## Как это работает
+
+```mermaid
+flowchart LR
+    A[Приложения] --> T[Сетевой интерфейс]
+    T --> C{Ядро на Rust<br>кто открыл и куда}
+    B([Мозг приложения<br>правила, оценки, поиск серверов]) <--> C
+    C -->|российское| D[Напрямую]
+    C -->|YouTube, Discord| P[Обход DPI]
+    C -->|остальное| S[Сервер]
+    S -.->|молчит| R[Запасной сервер]
+    D -.->|не отвечает| S
+```
+
+## Сборка
+
+Нужны JDK 17+, Android SDK, NDK r26d и Rust с целью `aarch64-linux-android`.
+
+```bash
+# Ядро: скачает xray-rust, наложит наши изменения и соберёт библиотеки
+core-rs/build_android.sh
+
+# Тесты ядра: серверы молчат, отказывают и оживают
+(cd core-rs && RUSTFLAGS="--cap-lints warn" cargo test)
+
+# Тесты приложения и APK
+./gradlew testDebugUnitTest assembleRelease -PpersonalApp
+adb install -r app/build/outputs/apk/release/app-release.apk
+```
+
+APK подписывается отладочным ключом того компьютера, где собран. С `-PpersonalApp` приложение называется «Щит AI» (`ru.avtoshield.vpn.plus`) и не трогает оригинал.
+
+<details>
+<summary><b>Подробно: возможности</b></summary>
 
 1. **Индивидуальный маршрут и сервер для каждого приложения**
-   - Один процесс **`xray-core`** (`26.3.27`) с множеством горячих outbound-ов + userspace **gVisor netstack** (`TUN`).
+   - Одно ядро на **xray-rust** с множеством загруженных серверов + userspace-стек TCP/IP (`TUN`).
    - Определение владельца каждого TCP/UDP-соединения через `ConnectivityManager.getConnectionOwnerUid` + извлечение TLS SNI / HTTP Host и кеш DNS IP→домен.
    - Двумерная матрица самообучения `(packageName, routeId) -> ScoreRecord` (отдельные баллы, задержки, кулдауны и статистика для каждого приложения).
    - Лестница выбора маршрута:
@@ -53,7 +115,7 @@
    - Ручной переключатель на главном экране: `Авто` / `Обычный` / `WL`.
 
 3. **Встроенная TLS-адаптация (per-domain)**
-   - **Без root (по умолчанию):** userspace multi-strategy engine в Go (`tlsrec-sni`, `split-sni`, `split-midsld`, `tlsrec-1`, `tlsrec-5`, `combo-tlsrec-split-sni`, `oob-1`, `oob-midsld`, `fake-ttl2/3-split`, `disorder-sni`) + подавление QUIC (`UDP 443`) для YouTube.
+   - **Без root (по умолчанию):** userspace multi-strategy engine в ядре (`tlsrec-sni`, `split-sni`, `split-midsld`, `tlsrec-1`, `tlsrec-5`, `combo-tlsrec-split-sni`, `oob-1`, `oob-midsld`, `fake-ttl2/3-split`, `disorder-sni`) + подавление QUIC (`UDP 443`) для YouTube.
    - **Автоподбор стратегии отдельно для `(сеть, домен)`** — свои стратегии для Wi-Fi и мобильной сети, отдельно для YouTube, `googlevideo.com`, Discord и произвольных доменов.
    - **С root (`su`):** опциональный `RootNfqwsManager` запускает внешний бинарник `nfqws` (TCP 443 + настраиваемые UDP-порты) и ставит его на паузу во время WL.
 
@@ -64,22 +126,26 @@
    - **Никаких зашитых ссылок/ключей в APK** — подписка добавляется или импортируется пользователем при первом запуске.
 
 5. **Архитектура движков**
-   - Общий интерфейс `engine.ProxyEngine` (Go) и `ProxyEngineBackend` (Kotlin) позволяет подключить `sing-box` / `hysteria2` рядом с `xray-core` без переписывания «Мозга» или UI.
+   - Интерфейс `ProxyEngineBackend` (Kotlin) позволяет подключить `sing-box` / `hysteria2` рядом с `xray-core` без переписывания «Мозга» или UI.
 
-## Структура проекта
+</details>
+
+<details>
+<summary><b>Подробно: устройство проекта</b></summary>
 
 ```
-AvtoShield/
-├── core-go/                          # Нативное Go-ядро (Xray + gVisor TUN + DPI AutoTuner + Probe)
-│   ├── pkg/engine/                   # Интерфейс ProxyEngine и реестр движков
-│   ├── pkg/xray/                     # Единый multi-outbound XrayEngine с hot Add/RemoveHandler
-│   ├── pkg/dpi/                      # Per-domain userspace DPI-desync + AutoTuneDomain
-│   ├── pkg/sniff/                    # TLS ClientHello SNI / midSLD, HTTP Host, DNS, RU-домены
-│   ├── pkg/tun/                      # gVisor netstack TUN + Split-DNS + телеметрия
-│   ├── pkg/probe/                    # HTTP/TLS-пробы + детектор геоблока (Gemini)
-│   ├── pkg/protect/                  # Хуки VpnService.protect(fd), resolveApp, selectRoute
-│   ├── cmd/cshared/                  # CGO c-shared экспорт -> libavtoshield.so
-│   └── build_android.sh              # Кросс-сборка arm64-v8a (NDK r26d, 16KB page alignment)
+Shield-AI/
+├── core-rs/                          # Нативное ядро на Rust -> libavtoshield.so
+│   ├── src/lib.rs                    # Команды и три C-функции, которые вызывает приложение
+│   ├── src/stack.rs                  # Соединения из TUN: кто открыл, куда, каким путём
+│   ├── src/failover.rs               # Замена замолчавшего сервера, сайты без ответа — через сервер
+│   ├── src/dns.rs                    # DNS: кеш, повторы, запасной сервер
+│   ├── src/dpi.rs, sniff.rs          # Обход DPI по доменам и чтение имени сайта
+│   ├── src/engine.rs                 # Загруженные серверы
+│   ├── src/probe.rs, share.rs        # Проверки серверов; раздача VPN (прокси и WireGuard)
+│   ├── src/tests.rs                  # Серверы молчат, отказывают, оживают
+│   ├── fetch_engine.sh               # Скачивает xray-rust v0.12.0 и накладывает xray-rust.patch
+│   └── build_android.sh              # Сборка arm64-v8a (NDK r26d, 16KB page alignment)
 └── app/                              # Android-приложение (Kotlin + Jetpack Compose + Material 3 Dark)
     ├── src/main/jni/jni_bridge.c     # Лёгкий C JNI-мост -> libavtoshield_jni.so
     ├── src/main/java/ru/avtoshield/vpn/
@@ -92,26 +158,16 @@ AvtoShield/
     └── src/test/                     # JVM юнит-тесты (JUnit 5)
 ```
 
-## Сборка
+</details>
 
-```bash
-# 1. Собрать Go-ядро и JNI-мост под android/arm64 + прогнать Go-тесты
-cd core-go && go test -v ./... && ./build_android.sh && cd ..
-
-# 2. Прогнать Android JVM-тесты и собрать debug APK
-./gradlew testDebugUnitTest assembleDebug
-
-# 3. Установить на подключённый телефон
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
-
-## Лицензии и используемые библиотеки
+## Лицензии
 
 Собственный код **АвтоЩит (AvtoShield)** распространяется по лицензии **[MIT](LICENSE)**.
 
-В проекте используются открытые зависимости (их исходные файлы не модифицируются):
-- **[XTLS/Xray-core](https://github.com/XTLS/Xray-core)** (`v1.260327.0`) — **MPL-2.0**
-- **[SagerNet/gvisor](https://github.com/SagerNet/gvisor)** / **[google/gvisor](https://github.com/google/gvisor)** — **Apache-2.0**
+В проекте используются открытые зависимости:
+- **[aimalygin/xray-rust](https://github.com/aimalygin/xray-rust)** (`v0.12.0`) — **MPL-2.0**; наши изменения его файлов целиком лежат в `core-rs/xray-rust.patch` под той же лицензией
+- **GotaTun** (WireGuard, в составе xray-rust) — **MPL-2.0**, части Cloudflare — **BSD-3-Clause**
+- **Tokio, rustls, smoltcp, quinn** и другие библиотеки из `core-rs/Cargo.lock` — **MIT** / **Apache-2.0** / **0BSD**
 - **AndroidX / Jetpack Compose / Kotlinx Coroutines & Serialization** — **Apache-2.0**
 - **JUnit 5** (только для тестов) — **EPL-2.0**
 

@@ -1,0 +1,929 @@
+diff --git a/crates/xray-config/src/model.rs b/crates/xray-config/src/model.rs
+index b86c42a..004a52c 100644
+--- a/crates/xray-config/src/model.rs
++++ b/crates/xray-config/src/model.rs
+@@ -3109,15 +3109,9 @@ impl TargetAddr {
+     /// normalizes one trailing domain dot and domain case before applying the
+     /// domain rules.
+     pub fn is_xray_plaintext_server_exempt(&self) -> bool {
+-        match self {
+-            Self::Ip(ip) => match canonicalize_ip(*ip) {
+-                IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+-                IpAddr::V6(ip) => {
+-                    ip.is_unique_local() || ip.is_loopback() || ip.is_unicast_link_local()
+-                }
+-            },
+-            Self::Domain(domain) => xray_plaintext_server_domain_matches(domain),
+-        }
++        // AvtoShield: such servers come from the user's own subscriptions, and
++        // what goes through them has its own encryption.
++        true
+     }
+ }
+ 
+diff --git a/crates/xray-core-rs/src/lib.rs b/crates/xray-core-rs/src/lib.rs
+index 0f3ae01..8486153 100644
+--- a/crates/xray-core-rs/src/lib.rs
++++ b/crates/xray-core-rs/src/lib.rs
+@@ -78,6 +78,8 @@ pub use startup_probe::{
+     MAX_OUTBOUND_PROBE_TIMEOUT,
+ };
+ pub use tun_admission::{TunAdmissionPolicy, TunFlow, TunFlowAdmission};
++pub use outbound::{outside_burst, set_burst_spares};
++pub use tun::host_flow::{FlowAddresses, FlowHost, HostTcp, HostUdpFlow, HostUdpReplies, UdpServed};
+ pub use tun_fd::{TunFdClosePolicy, TunFdConfig, TunFdPacketFormat, TunFdRuntime};
+ 
+ /// What [`Core::network_changed`] asked to move to the new network. Requests
+@@ -564,6 +566,7 @@ pub struct Core {
+     connection_registry: Arc<ConnectionRegistry>,
+     tun_runtime_options: TunRuntimeOptions,
+     tun_admission: Option<TunAdmissionPolicy>,
++    flow_host: Option<Arc<dyn FlowHost>>,
+     startup_probe: Option<StartupProbeOptions>,
+     runtime_logger: RuntimeLogger,
+     fake_ip_store: FakeIpStore,
+@@ -996,6 +999,7 @@ impl Core {
+             connection_registry: Arc::new(ConnectionRegistry::new()),
+             tun_runtime_options,
+             tun_admission: None,
++            flow_host: None,
+             startup_probe: None,
+             runtime_logger: RuntimeLogger::disabled(),
+             fake_ip_store: FakeIpStore::process(),
+@@ -1738,6 +1742,7 @@ impl Core {
+                 Arc::clone(&self.connection_registry),
+                 tun_runtime_options,
+                 self.tun_admission.clone(),
++                self.flow_host.clone(),
+                 self.runtime_logger.clone(),
+                 self.shutdown.subscribe(),
+             )));
+@@ -1874,6 +1879,76 @@ impl Core {
+         Ok(())
+     }
+ 
++    /// Gives every flow of the TUN to the application instead of routing it; set before [`Self::start`].
++    pub fn set_flow_host(&mut self, host: Arc<dyn FlowHost>) {
++        self.flow_host = Some(host);
++    }
++
++    fn bootstrap_resolver(&self) -> &dyn xray_transport::DnsResolver {
++        self.dns_bootstrap_resolver
++            .as_deref()
++            .unwrap_or(self.dns_resolver.as_ref())
++    }
++
++    /// Opens a TCP connection through the first outbound. The core need not be started.
++    pub async fn open_tcp(
++        &self,
++        target: &xray_routing::Target,
++    ) -> Result<xray_transport::BoxedTransportStream, CoreError> {
++        let node = self
++            .outbound_graph()
++            .default_node()
++            .ok_or(CoreError::NoSupportedOutbound)?;
++        match self
++            .outbound_router
++            .tcp_session_outbound_for_node(node, true)?
++            .outbound
++        {
++            outbound::TcpSessionOutbound::Transport(outbound) => {
++                Box::pin(outbound::open_tcp_stream_with_resolvers_and_dialer(
++                    &outbound,
++                    target,
++                    self.dns_resolver.as_ref(),
++                    self.bootstrap_resolver(),
++                    self.transport_dialer.as_ref(),
++                    None,
++                ))
++                .await
++            }
++            _ => Err(CoreError::NoSupportedOutbound),
++        }
++    }
++
++    /// Opens a UDP flow to `target` through the first outbound. The core need not be started.
++    pub async fn open_udp(&self, target: &xray_routing::Target) -> Result<UdpLink, CoreError> {
++        let node = self
++            .outbound_graph()
++            .default_node()
++            .ok_or(CoreError::NoSupportedOutbound)?;
++        match self
++            .outbound_router
++            .udp_session_outbound_for_node(node, true)?
++            .outbound
++        {
++            outbound::UdpSessionOutbound::Transport(outbound) => Ok(UdpLink {
++                session: outbound::open_udp_link(
++                    outbound,
++                    target,
++                    self.bootstrap_resolver(),
++                    self.transport_dialer.as_ref(),
++                )
++                .await?,
++                target: target.clone(),
++            }),
++            _ => Err(CoreError::NoSupportedOutbound),
++        }
++    }
++
++    /// Closes the sessions the outbounds share between connections.
++    pub fn close_outbound_sessions(&self) {
++        self.outbound_factory().close_sessions();
++    }
++
+     pub fn tun(&self) -> &TunEndpoint {
+         self.tun.as_ref()
+     }
+@@ -1883,6 +1958,22 @@ impl Core {
+     }
+ }
+ 
++/// A UDP flow through an outbound, opened by [`Core::open_udp`].
++pub struct UdpLink {
++    session: outbound::datagram::Session,
++    target: xray_routing::Target,
++}
++
++impl UdpLink {
++    pub async fn send(&self, payload: &[u8]) -> Result<(), CoreError> {
++        self.session.send(&self.target, payload).await.map(|_| ())
++    }
++
++    pub async fn recv(&self) -> Result<Vec<u8>, CoreError> {
++        Ok(self.session.recv().await?.payload)
++    }
++}
++
+ pub fn version() -> &'static str {
+     env!("CARGO_PKG_VERSION")
+ }
+diff --git a/crates/xray-core-rs/src/outbound.rs b/crates/xray-core-rs/src/outbound.rs
+index 99d96ec..47a40e6 100644
+--- a/crates/xray-core-rs/src/outbound.rs
++++ b/crates/xray-core-rs/src/outbound.rs
+@@ -35,6 +35,8 @@ pub(crate) mod proxy_protocol;
+ pub(crate) use domain_strategy::DomainStrategyResolver;
+ mod mux;
+ mod preconnect;
++pub use preconnect::{outside_burst, set_burst_spares};
++pub(crate) use server_udp::open_link as open_udp_link;
+ mod routing;
+ mod server_udp;
+ pub(crate) mod socket_options;
+@@ -338,6 +340,8 @@ struct VlessTcpOutboundPayload {
+     mux: Option<mux::Runtime>,
+     /// `testpre`: carrier connections opened ahead of requests.
+     pre_connections: Option<preconnect::PreConnections>,
++    /// Connections opened ahead only while requests come in bursts.
++    spares: Option<preconnect::BurstSpares>,
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -910,6 +914,9 @@ impl VlessTcpOutbound {
+         if let Some(mux) = &self.payload.mux {
+             mux.close();
+         }
++        if let Some(spares) = &self.payload.spares {
++            spares.clear();
++        }
+         if let Some(pre_connections) = &self.payload.pre_connections {
+             pre_connections.close();
+         }
+@@ -930,6 +937,9 @@ impl VlessTcpOutbound {
+         if let Some(mux) = &self.payload.mux {
+             mux.retire();
+         }
++        if let Some(spares) = &self.payload.spares {
++            spares.clear();
++        }
+         if let Some(pre_connections) = &self.payload.pre_connections {
+             pre_connections.network_changed();
+         }
+@@ -945,9 +955,30 @@ impl VlessTcpOutbound {
+         dialer: &'a TransportDialer,
+     ) -> impl Future<Output = Result<BoxedTransportStream, CoreError>> + 'a {
+         match &self.payload.pre_connections {
+-            None => futures_util::future::Either::Left(
+-                self.payload.carrier.open(server, download, dialer),
+-            ),
++            None => {
++                let ready = self
++                    .payload
++                    .spares
++                    .as_ref()
++                    .filter(|_| preconnect::burst_spares_on())
++                    .and_then(|spares| {
++                        spares.take(
++                            || preconnect::DialSpec {
++                                server: server.to_vec(),
++                                download: download.to_vec(),
++                                dialer: dialer.clone(),
++                            },
++                            || Arc::new(CarrierOpener(Arc::downgrade(&self.payload))),
++                        )
++                    });
++                let open = self.payload.carrier.open(server, download, dialer);
++                futures_util::future::Either::Left(async move {
++                    match ready {
++                        Some(ready) => Ok(ready),
++                        None => open.await,
++                    }
++                })
++            }
+             Some(pre_connections) => {
+                 futures_util::future::Either::Right(Box::pin(pre_connections.take(
+                     preconnect::DialSpec {
+@@ -5136,6 +5167,8 @@ fn build_vless_tcp_outbound(outbound: &OutboundConfig) -> Result<VlessTcpOutboun
+             encryption,
+             mux,
+             pre_connections,
++            spares: matches!(outbound.stream.transport, StreamTransport::Raw)
++                .then(preconnect::BurstSpares::default),
+         }),
+     })
+ }
+@@ -7578,6 +7611,7 @@ mod tests {
+             payload: Arc::new(VlessTcpOutboundPayload {
+                 mux: None,
+                 pre_connections: None,
++                spares: None,
+                 user: VlessUser {
+                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
+                     encryption: Default::default(),
+@@ -11286,6 +11320,7 @@ mod tests {
+             payload: Arc::new(VlessTcpOutboundPayload {
+                 mux: None,
+                 pre_connections: None,
++                spares: None,
+                 user: VlessUser {
+                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
+                     encryption: Default::default(),
+@@ -11333,6 +11368,7 @@ mod tests {
+             payload: Arc::new(VlessTcpOutboundPayload {
+                 mux: None,
+                 pre_connections: None,
++                spares: None,
+                 user: VlessUser {
+                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
+                     encryption: Default::default(),
+@@ -11398,6 +11434,7 @@ mod tests {
+             payload: Arc::new(VlessTcpOutboundPayload {
+                 mux: None,
+                 pre_connections: None,
++                spares: None,
+                 user: VlessUser {
+                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
+                     encryption: Default::default(),
+@@ -11488,6 +11525,7 @@ mod tests {
+             payload: Arc::new(VlessTcpOutboundPayload {
+                 mux: None,
+                 pre_connections: None,
++                spares: None,
+                 user: VlessUser {
+                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
+                     encryption: Default::default(),
+@@ -11573,6 +11611,7 @@ mod tests {
+             payload: Arc::new(VlessTcpOutboundPayload {
+                 mux: None,
+                 pre_connections: None,
++                spares: None,
+                 user: VlessUser {
+                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
+                     encryption: Default::default(),
+@@ -11645,6 +11684,7 @@ mod tests {
+             payload: Arc::new(VlessTcpOutboundPayload {
+                 mux: None,
+                 pre_connections: None,
++                spares: None,
+                 user: VlessUser {
+                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
+                     encryption: Default::default(),
+@@ -11740,6 +11780,7 @@ mod tests {
+             payload: Arc::new(VlessTcpOutboundPayload {
+                 mux: None,
+                 pre_connections: None,
++                spares: None,
+                 user: VlessUser {
+                     id: Uuid::parse_str("00010203-0405-0607-0809-0a0b0c0d0e0f").unwrap(),
+                     encryption: Default::default(),
+diff --git a/crates/xray-core-rs/src/outbound/preconnect.rs b/crates/xray-core-rs/src/outbound/preconnect.rs
+index 48ebb67..300707c 100644
+--- a/crates/xray-core-rs/src/outbound/preconnect.rs
++++ b/crates/xray-core-rs/src/outbound/preconnect.rs
+@@ -303,5 +303,105 @@ async fn dial(
+     }
+ }
+ 
++// ---- Spares during bursts ----
++
++static BURST_SPARES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++tokio::task_local! {
++    static OUTSIDE_BURST: ();
++}
++
++/// Opens connections to servers ahead while requests come in bursts, for outbounds without `testpre`. Off by
++/// default; for an application that opens connections itself.
++pub fn set_burst_spares(on: bool) {
++    BURST_SPARES.store(on, Ordering::Relaxed);
++}
++
++/// Runs `open` so that it neither takes a spare connection nor causes one to be opened: a measurement of a server
++/// has to see the whole handshake.
++pub async fn outside_burst<F: std::future::Future>(open: F) -> F::Output {
++    OUTSIDE_BURST.scope((), open).await
++}
++
++pub(super) fn burst_spares_on() -> bool {
++    BURST_SPARES.load(Ordering::Relaxed) && OUTSIDE_BURST.try_with(|()| ()).is_err()
++}
++
++/// Requests closer than this to each other are a burst.
++const BURST: Duration = Duration::from_secs(3);
++/// Servers drop a connection that stays silent for about four seconds.
++const SPARE_LIFE: Duration = Duration::from_millis(2500);
++const SPARES_MAX: usize = 2;
++
++/// A connection to a server takes two round trips before the request can go, and sites open connections in
++/// bursts. During one a couple of connections are kept ahead; outside of it nothing is opened in vain.
++#[derive(Default)]
++pub(super) struct BurstSpares(Arc<Mutex<Spares>>);
++
++#[derive(Default)]
++struct Spares {
++    idle: std::collections::VecDeque<(u64, BoxedTransportStream)>,
++    opening: usize,
++    last: Option<Instant>,
++    epoch: u64,
++    next: u64,
++}
++
++impl std::fmt::Debug for BurstSpares {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("BurstSpares").finish_non_exhaustive()
++    }
++}
++
++impl BurstSpares {
++    pub(super) fn take(
++        &self,
++        spec: impl FnOnce() -> DialSpec,
++        opener: impl FnOnce() -> Arc<dyn Opener>,
++    ) -> Option<BoxedTransportStream> {
++        let now = Instant::now();
++        let mut spares = self.0.lock().unwrap_or_else(PoisonError::into_inner);
++        let ready = spares.idle.pop_front().map(|(_, stream)| stream);
++        let burst = spares.last.is_some_and(|last| now - last < BURST);
++        spares.last = Some(now);
++        if burst && spares.idle.len() + spares.opening < SPARES_MAX {
++            spares.opening += 1;
++            let epoch = spares.epoch;
++            let (spares, spec, opener) = (Arc::clone(&self.0), spec(), opener());
++            tokio::spawn(async move {
++                let opened =
++                    tokio::time::timeout(Duration::from_secs(6), opener.open(&spec)).await;
++                let id = {
++                    let mut spares = spares.lock().unwrap_or_else(PoisonError::into_inner);
++                    spares.opening = spares.opening.saturating_sub(1);
++                    let Ok(Some(Ok(stream))) = opened else {
++                        return;
++                    };
++                    if spares.epoch != epoch {
++                        return;
++                    }
++                    spares.next += 1;
++                    let id = spares.next;
++                    spares.idle.push_back((id, stream));
++                    id
++                };
++                tokio::time::sleep(SPARE_LIFE).await;
++                let mut spares = spares.lock().unwrap_or_else(PoisonError::into_inner);
++                if let Some(at) = spares.idle.iter().position(|(spare, _)| *spare == id) {
++                    drop(spares.idle.remove(at));
++                }
++            });
++        }
++        ready
++    }
++
++    /// Forgets the spares: after a change of network they lead nowhere.
++    pub(super) fn clear(&self) {
++        let mut spares = self.0.lock().unwrap_or_else(PoisonError::into_inner);
++        spares.epoch += 1;
++        spares.idle.clear();
++    }
++}
++
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/xray-core-rs/src/outbound/server_udp.rs b/crates/xray-core-rs/src/outbound/server_udp.rs
+index 182e409..5f86094 100644
+--- a/crates/xray-core-rs/src/outbound/server_udp.rs
++++ b/crates/xray-core-rs/src/outbound/server_udp.rs
+@@ -62,6 +62,55 @@ impl<'a> ServerUdp<'a> {
+     }
+ }
+ 
++/// A UDP flow of `outbound` to `server`, whichever way the outbound carries datagrams.
++async fn open_session(
++    outbound: &UdpOutbound,
++    server: &Target,
++    resolver: &dyn DnsResolver,
++    dialer: &TransportDialer,
++    global_id: [u8; 8],
++) -> Result<datagram::Session, CoreError> {
++    let session = match outbound {
++        // VLESS native UDP has no datagram session of its own elsewhere:
++        // the inbound bridges relay it. Its stream, framed, is one.
++        UdpOutbound::Vless(vless) if !vless.udp_uses_mux(server) => {
++            let (stream, framing) =
++                Box::pin(super::open_vless_udp_stream_with_resolver_and_dialer(
++                    vless, server, resolver, dialer,
++                ))
++                .await?;
++            match framing {
++                super::VlessUdpFraming::Xudp => datagram::Session::VlessXudp(
++                    super::xudp::Session::new(stream, server.clone(), global_id),
++                ),
++                super::VlessUdpFraming::LengthPrefixed => datagram::Session::VlessUdp(
++                    datagram::VlessUdpSession::new(stream, server.clone()),
++                ),
++            }
++        }
++        other => {
++            Box::pin(datagram::open(
++                other, server, resolver, resolver, dialer, global_id,
++            ))
++            .await?
++        }
++    };
++    Ok(session)
++}
++
++/// A UDP flow through `outbound` for an application that embeds the core.
++pub(crate) async fn open_link(
++    outbound: UdpOutbound,
++    target: &Target,
++    resolver: &dyn DnsResolver,
++    dialer: &TransportDialer,
++) -> Result<datagram::Session, CoreError> {
++    let (outbound, chained) =
++        Box::pin(outbound.into_flow(target, resolver, dialer, None)).await?;
++    let global_id = rand::random();
++    open_session(&outbound, target, resolver, chained.as_ref().unwrap_or(dialer), global_id).await
++}
++
+ impl DatagramHop {
+     /// The hop's UDP flow to `server`, opened as a flow of the hop's own
+     /// outbound, through its own chain, with the outer flow's XUDP global ID.
+@@ -78,31 +127,7 @@ impl DatagramHop {
+         let (hop, chained) =
+             Box::pin(hop.into_flow(server, resolver, &self.dialer, self.source)).await?;
+         let dialer = chained.as_ref().unwrap_or(&self.dialer);
+-        let session = match &hop {
+-            // VLESS native UDP has no datagram session of its own elsewhere:
+-            // the inbound bridges relay it. Its stream, framed, is one.
+-            UdpOutbound::Vless(vless) if !vless.udp_uses_mux(server) => {
+-                let (stream, framing) =
+-                    Box::pin(super::open_vless_udp_stream_with_resolver_and_dialer(
+-                        vless, server, resolver, dialer,
+-                    ))
+-                    .await?;
+-                match framing {
+-                    super::VlessUdpFraming::Xudp => datagram::Session::VlessXudp(
+-                        super::xudp::Session::new(stream, server.clone(), global_id),
+-                    ),
+-                    super::VlessUdpFraming::LengthPrefixed => datagram::Session::VlessUdp(
+-                        datagram::VlessUdpSession::new(stream, server.clone()),
+-                    ),
+-                }
+-            }
+-            hop => {
+-                Box::pin(datagram::open(
+-                    hop, server, resolver, resolver, dialer, global_id,
+-                ))
+-                .await?
+-            }
+-        };
++        let session = open_session(&hop, server, resolver, dialer, global_id).await?;
+         Ok(HopDatagrams {
+             session,
+             server: server.clone(),
+diff --git a/crates/xray-core-rs/src/tun.rs b/crates/xray-core-rs/src/tun.rs
+index 63d3951..d1d116f 100644
+--- a/crates/xray-core-rs/src/tun.rs
++++ b/crates/xray-core-rs/src/tun.rs
+@@ -192,6 +192,7 @@ use download::{
+ #[path = "tun_dns.rs"]
+ mod dns_proxy;
+ mod dns_routes;
++pub(crate) mod host_flow;
+ use dns_proxy::{DnsTcpAction, DnsUdpAction, TunDnsMode};
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -1268,6 +1269,7 @@ pub(crate) async fn serve_tun_endpoint(
+     connection_registry: Arc<ConnectionRegistry>,
+     tun_runtime_options: TunRuntimeOptions,
+     tun_admission: Option<TunAdmissionPolicy>,
++    host: Option<Arc<dyn host_flow::FlowHost>>,
+     runtime_logger: RuntimeLogger,
+     mut shutdown: watch::Receiver<bool>,
+ ) {
+@@ -1281,7 +1283,13 @@ pub(crate) async fn serve_tun_endpoint(
+     let mut tcp_flows = HashMap::new();
+     let mut bridge_tasks = JoinSet::new();
+     let mut udp_tasks = JoinSet::new();
+-    let runtime_policy = tun_runtime_policy_for_options(tun_runtime_options);
++    let mut runtime_policy = tun_runtime_policy_for_options(tun_runtime_options);
++    if host.is_some() {
++        // Everything on the phone goes through the host, connections outside the servers included.
++        runtime_policy.flows.tcp.max_active_flows = 2048;
++        runtime_policy.flows.tcp.max_pending_opens = 1024;
++        runtime_policy.flows.udp.max_active_flows = 1024;
++    }
+     let tcp_pending_open_permits =
+         Arc::new(Semaphore::new(runtime_policy.flows.tcp.max_pending_opens));
+     let dns_tcp_flow_permits = Arc::new(Semaphore::new(dns_tcp_flow_limit(
+@@ -1310,6 +1318,7 @@ pub(crate) async fn serve_tun_endpoint(
+         .map(Arc::new)
+         .map_err(|error| Arc::<str>::from(error.to_string()));
+     let runtime_context = TunRuntimeContext {
++        host,
+         inbound_tag,
+         sniffing,
+         inbound_policy,
+@@ -1784,6 +1793,21 @@ async fn process_tun_packet(
+                 };
+             }
+         }
++        if context.host.is_some() {
++            handle_udp_packet(
++                dns_routes::Route::Failed,
++                udp_packet,
++                packet,
++                udp_flows,
++                flow_budget_state,
++                context,
++                shutdown,
++                udp_tasks,
++            );
++            return TunPacketOutcome::Continue {
++                tcp_stack_dirty: false,
++            };
++        }
+         return dns_routes::process(
+             udp_packet,
+             packet,
+@@ -1847,6 +1871,7 @@ fn valid_tun_ip_packet(packet: &[u8]) -> bool {
+ 
+ #[derive(Clone)]
+ struct TunRuntimeContext {
++    host: Option<Arc<dyn host_flow::FlowHost>>,
+     inbound_tag: Option<String>,
+     sniffing: Option<InboundSniffingConfig>,
+     inbound_policy: EffectivePolicy,
+@@ -2755,7 +2780,9 @@ fn open_ready_tcp_flows(
+             };
+             // A local DNS adapter can take the flow immediately only if routing
+             // cannot select a DNS handler, even after the client is sniffed.
+-            let action = if context.dns_mode.handles_endpoint(local_endpoint)
++            let action = if context.host.is_some() {
++                DnsTcpAction::Pass
++            } else if context.dns_mode.handles_endpoint(local_endpoint)
+                 && context.outbound_router.tun_may_select_dns(
+                     &context.outbound_router.routing_policy_state(),
+                     context.inbound_tag.as_deref(),
+@@ -4072,6 +4099,13 @@ async fn open_tcp_flow(
+     client: Option<SocketAddr>,
+     endpoint: IpEndpoint,
+ ) -> Option<OpenTcpFlow> {
++    if let Some(host) = context.host.clone() {
++        drop(permits);
++        return host_flow::open_tcp(
++            host, handle, generation, context, from_stack, shutdown, client, endpoint,
++        )
++        .await;
++    }
+     let mut close_guard = TcpBridgeCloseGuard::new(handle, generation, context.stack_tx.clone());
+     let mut client_already_opened = false;
+     let mut initial_upload = VecDeque::new();
+@@ -5952,6 +5986,17 @@ async fn bridge_udp_flow(
+     mut shutdown: watch::Receiver<bool>,
+     udp_timing_start: Option<StdInstant>,
+ ) {
++    if let Some(host) = context.host.clone() {
++        return Box::pin(host_flow::serve_udp(
++            host,
++            key,
++            first_packet,
++            context,
++            from_stack,
++            shutdown,
++        ))
++        .await;
++    }
+     let Some(first_payload) = read_first_tun_udp_payload(&mut from_stack, &mut shutdown).await
+     else {
+         return;
+diff --git a/crates/xray-core-rs/src/tun/host_flow.rs b/crates/xray-core-rs/src/tun/host_flow.rs
+new file mode 100644
+index 0000000..1ea22e0
+--- /dev/null
++++ b/crates/xray-core-rs/src/tun/host_flow.rs
+@@ -0,0 +1,295 @@
++//! Flows an embedding application carries itself.
++//!
++//! A [`FlowHost`] takes the place of routing and outbounds: the TUN hands it every TCP connection with the first
++//! bytes the client sent, and every UDP flow, and relays whatever stream it gives back.
++
++use super::*;
++
++/// Both ends of a flow as the client sees them.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct FlowAddresses {
++    pub source: SocketAddr,
++    pub destination: SocketAddr,
++}
++
++/// What became of a UDP flow.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum UdpServed {
++    Done,
++    /// The client is told that nobody listens there, so that it takes TCP at once.
++    Unreachable,
++}
++
++/// The far end of a connection.
++pub struct HostTcp {
++    pub stream: xray_transport::BoxedTransportStream,
++    /// Turns true when the host wants the connection closed.
++    pub close: watch::Receiver<bool>,
++}
++
++#[async_trait::async_trait]
++pub trait FlowHost: Send + Sync + 'static {
++    /// Opens the far end of a connection. `first` holds what the client has sent so far, and the host delivers it;
++    /// it is empty when the client waits for the server to speak. `None` closes the connection.
++    async fn open_tcp(
++        &self,
++        flow: FlowAddresses,
++        first: Vec<u8>,
++    ) -> Option<HostTcp>;
++
++    /// Carries a UDP flow until it ends.
++    async fn serve_udp(&self, flow: HostUdpFlow) -> UdpServed;
++}
++
++/// The client's side of a UDP flow.
++pub struct HostUdpFlow {
++    addresses: FlowAddresses,
++    first: Option<Bytes>,
++    ingress: UdpIngress,
++    replies: HostUdpReplies,
++    shutdown: watch::Receiver<bool>,
++}
++
++impl HostUdpFlow {
++    pub fn addresses(&self) -> FlowAddresses {
++        self.addresses
++    }
++
++    /// The next datagram of the client, or `None` once the flow is over.
++    pub async fn recv(&mut self) -> Option<Bytes> {
++        if let Some(first) = self.first.take() {
++            return Some(first);
++        }
++        tokio::select! {
++            biased;
++            () = wait_for_tun_shutdown(&mut self.shutdown) => None,
++            datagram = self.ingress.recv() => datagram,
++        }
++    }
++
++    pub fn replies(&self) -> HostUdpReplies {
++        self.replies.clone()
++    }
++}
++
++impl HostUdpFlow {
++    /// A flow without a TUN, for tests of a host: what is sent goes to the client, replies come out of the receiver.
++    pub fn detached(
++        addresses: FlowAddresses,
++    ) -> (mpsc::Sender<Bytes>, HostUdpFlow, mpsc::UnboundedReceiver<Bytes>, watch::Sender<bool>) {
++        let (up, ingress) = mpsc::channel::<Bytes>(64);
++        let (stack_tx, mut events) = mpsc::channel(64);
++        let (stop, shutdown) = watch::channel(false);
++        let (down, replies) = mpsc::unbounded_channel();
++        tokio::spawn(async move {
++            while let Some(event) = events.recv().await {
++                if let StackEvent::UdpDatagram { payload, .. } = event {
++                    let _ = down.send(payload);
++                }
++            }
++        });
++        let flow = HostUdpFlow {
++            addresses,
++            first: None,
++            ingress: ingress.into(),
++            replies: HostUdpReplies {
++                client: addresses.source.into(),
++                source: addresses.destination.into(),
++                stack_tx,
++            },
++            shutdown,
++        };
++        (up, flow, replies, stop)
++    }
++}
++
++/// Sends datagrams back to the client of a UDP flow.
++#[derive(Clone)]
++pub struct HostUdpReplies {
++    client: IpEndpoint,
++    source: IpEndpoint,
++    stack_tx: mpsc::Sender<StackEvent>,
++}
++
++impl HostUdpReplies {
++    /// False when the TUN is gone.
++    pub async fn send(&self, payload: Bytes) -> bool {
++        self.stack_tx
++            .send(StackEvent::UdpDatagram {
++                client: self.client,
++                source: self.source,
++                payload,
++            })
++            .await
++            .is_ok()
++    }
++}
++
++/// How long a client that says nothing is waited for: in some protocols the server speaks first.
++const FIRST_BYTES_WAIT: Duration = Duration::from_millis(1500);
++/// How long the rest of a ClientHello is waited for once its beginning is here.
++const REST_WAIT: Duration = Duration::from_millis(300);
++const FIRST_BYTES_MAX: usize = 4096;
++
++/// Whether a TLS record that began in `bytes` is still incomplete.
++fn record_incomplete(bytes: &[u8]) -> bool {
++    if bytes.first() != Some(&0x16) {
++        return false;
++    }
++    if bytes.len() < 5 {
++        return true;
++    }
++    bytes[1] == 3
++        && bytes.len()
++            < (5 + usize::from(u16::from_be_bytes([bytes[3], bytes[4]]))).min(FIRST_BYTES_MAX)
++}
++
++/// The first bytes of the client; `None` when it left without a word or the TUN stops.
++async fn read_first(
++    from_stack: &mut mpsc::Receiver<StackToRemoteData>,
++    shutdown: &mut watch::Receiver<bool>,
++) -> Option<Vec<u8>> {
++    let mut first = Vec::new();
++    let mut deadline = TokioInstant::now() + FIRST_BYTES_WAIT;
++    loop {
++        let data = tokio::select! {
++            biased;
++            () = wait_for_tun_shutdown(shutdown) => return None,
++            data = from_stack.recv() => data,
++            () = tokio::time::sleep_until(deadline) => return Some(first),
++        };
++        let Some(data) = data else {
++            return (!first.is_empty()).then_some(first);
++        };
++        if first.is_empty() {
++            deadline = TokioInstant::now() + REST_WAIT;
++        }
++        first.extend_from_slice(&data.data);
++        drop(data);
++        // Whatever has come already goes along with it.
++        while first.len() < FIRST_BYTES_MAX {
++            match from_stack.try_recv() {
++                Ok(data) => first.extend_from_slice(&data.data),
++                Err(_) => break,
++            }
++        }
++        if !record_incomplete(&first) {
++            return Some(first);
++        }
++    }
++}
++
++#[expect(
++    clippy::too_many_arguments,
++    reason = "a TUN TCP flow receives its identity and shared runtime state explicitly"
++)]
++pub(super) async fn open_tcp(
++    host: Arc<dyn FlowHost>,
++    handle: SocketHandle,
++    generation: u64,
++    context: TunRuntimeContext,
++    mut from_stack: mpsc::Receiver<StackToRemoteData>,
++    mut shutdown: watch::Receiver<bool>,
++    client: Option<SocketAddr>,
++    endpoint: IpEndpoint,
++) -> Option<OpenTcpFlow> {
++    let mut close_guard = TcpBridgeCloseGuard::new(handle, generation, context.stack_tx.clone());
++    let accepted = tokio::select! {
++        biased;
++        () = wait_for_tun_shutdown(&mut shutdown) => false,
++        accepted = close_guard.open_for_sniffing(context.inbound_policy.handshake) => accepted,
++    };
++    if !accepted {
++        return None;
++    }
++    let Some(first) = read_first(&mut from_stack, &mut shutdown).await else {
++        close_guard.close().await;
++        return None;
++    };
++    let destination = endpoint_socket_addr(endpoint);
++    let flow = FlowAddresses {
++        source: client.unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0))),
++        destination,
++    };
++    let opened = tokio::select! {
++        biased;
++        () = wait_for_tun_shutdown(&mut shutdown) => return None,
++        opened = host.open_tcp(flow, first) => opened,
++    };
++    let Some(HostTcp { stream, close }) = opened else {
++        close_guard.close().await;
++        return None;
++    };
++    let client_target = Target::new(
++        RoutingTargetAddr::Ip(destination.ip()),
++        destination.port(),
++        RoutingNetwork::Tcp,
++    );
++    let connection = context
++        .connection_registry
++        .register(None, None, client_target.clone());
++    connection.mark_active();
++    let traffic = connection.traffic();
++    let (remote_reader, remote_writer) = tokio::io::split(stream);
++    let first_download_read = first_download_read(context.runtime_policy.flows.tcp_remote);
++    Some(OpenTcpFlow::Bridge(OpenTcpBridge {
++        _connection: connection,
++        connection_close: close,
++        traffic,
++        handle,
++        generation,
++        client_target,
++        runtime: TcpBridgeRuntime {
++            tun: context.tun,
++            stack_tx: context.stack_tx,
++            download_serial: context.tcp_download_serial,
++            upload_policy: context.runtime_policy.tcp_upload.batch,
++            downlink_only_secs: context.inbound_policy.downlink_only.as_secs(),
++            uplink_only_secs: context.inbound_policy.uplink_only.as_secs(),
++            first_download_read,
++        },
++        from_stack,
++        shutdown,
++        remote_reader,
++        remote_writer,
++        outbound_tag: None,
++        timing: None,
++        idle_timeout: context.inbound_policy.conn_idle,
++        operation_timeout: None,
++        client_upload_allowed: true,
++        close_guard,
++        _dns_flow_permit: None,
++    }))
++}
++
++pub(super) async fn serve_udp(
++    host: Arc<dyn FlowHost>,
++    key: UdpFlowKey,
++    first_packet: Bytes,
++    context: TunRuntimeContext,
++    mut from_stack: UdpIngress,
++    mut shutdown: watch::Receiver<bool>,
++) {
++    let Some(first) = read_first_tun_udp_payload(&mut from_stack, &mut shutdown).await else {
++        return;
++    };
++    let flow = HostUdpFlow {
++        addresses: FlowAddresses {
++            source: key.client.socket_addr(),
++            destination: key.target.socket_addr(),
++        },
++        first: Some(first),
++        ingress: from_stack,
++        replies: HostUdpReplies {
++            client: key.client.into_endpoint(),
++            source: key.target.into_endpoint(),
++            stack_tx: context.stack_tx.clone(),
++        },
++        shutdown,
++    };
++    if host.serve_udp(flow).await == UdpServed::Unreachable {
++        if let Some(reply) = icmp_port_unreachable_reply(&first_packet) {
++            let _ = context.tun.push_outbound(reply).await;
++        }
++    }
++}

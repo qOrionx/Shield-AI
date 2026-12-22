@@ -21,7 +21,7 @@ import ru.avtoshield.vpn.model.RouteKind
 import ru.avtoshield.vpn.model.TelemetryEvent
 
 /**
- * JNI bridge to the in-process Go c-shared engine (libavtoshield.so + libavtoshield_jni.so).
+ * JNI bridge to the in-process Rust core (core-rs) (libavtoshield.so + libavtoshield_jni.so).
  */
 class GoCoreNative : ProxyEngineBackend {
 
@@ -108,7 +108,7 @@ class GoCoreNative : ProxyEngineBackend {
             if (ok) {
                 Result.success(obj["data"])
             } else {
-                Result.failure(RuntimeException(obj["error"]?.jsonPrimitive?.contentOrNull ?: "Go core error"))
+                Result.failure(RuntimeException(obj["error"]?.jsonPrimitive?.contentOrNull ?: "core error"))
             }
         } catch (e: Throwable) {
             Result.failure(e)

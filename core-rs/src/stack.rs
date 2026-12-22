@@ -1,0 +1,767 @@
+//! Every connection of the applications passes here: whose it is, where it goes, and how it ended.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::Serialize;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{sleep, sleep_until, timeout, Instant as Tick};
+use xray_core_rs::{FlowAddresses, FlowHost, HostTcp, HostUdpFlow, UdpServed};
+use xray_routing::{Network, Target, TargetAddr};
+use xray_transport::{BoxedTransportStream, TransportStream};
+
+use crate::dns::{self, Cache, Sessions};
+use crate::dpi;
+use crate::engine::{target, Servers};
+use crate::failover::{Opened, Paths, Pulse};
+use crate::hooks::{self, Kind, Route};
+use crate::net::{self, describe};
+use crate::sniff;
+
+/// The DNS server given to applications (see AvtoShieldVpnService).
+const TUN_DNS: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 111, 0, 2));
+const STALL_AFTER: Duration = Duration::from_secs(8);
+const UDP_IDLE: Duration = Duration::from_secs(60);
+const QUIC_REFUSED_FOR: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Default)]
+pub struct Config {
+    pub local_dns: String,
+    pub remote_dns: String,
+    pub network: String,
+    pub whitelist: bool,
+    pub ipv6: bool,
+    pub split_dns: bool,
+    /// The server for names and for sites that cannot be reached directly.
+    pub server: String,
+    /// Checked spare servers, best first.
+    pub standby: Vec<String>,
+    /// Sites of subscriptions: they must be found even when every server is silent.
+    pub own_hosts: Vec<String>,
+    /// The interface was made by the root helper, Android itself knows nothing about it.
+    pub root: bool,
+    /// Servers of a guest: no rules, no telemetry, nothing past a server.
+    pub guests: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Event {
+    pub pkg: String,
+    pub domain: String,
+    pub dst_ip: String,
+    pub dst_port: u16,
+    pub proto: &'static str,
+    pub route: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub strategy: String,
+    pub outcome: &'static str,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    pub ts: u64,
+}
+
+impl Event {
+    pub fn about_server(proto: &'static str, route: String, outcome: &'static str) -> Self {
+        Self { proto, route, outcome, ..Self::default() }
+    }
+}
+
+struct Flow {
+    key: String,
+    close: watch::Sender<bool>,
+}
+
+pub struct Stack {
+    cfg: RwLock<Arc<Config>>,
+    pub servers: Option<Arc<dyn Servers>>,
+    store: Arc<dpi::Store>,
+    names: Mutex<HashMap<IpAddr, Arc<str>>>,
+    pub dead_direct: Mutex<HashMap<String, Instant>>,
+    quic_refused: Mutex<HashMap<(SocketAddr, SocketAddr), Instant>>,
+    pub paths: Mutex<Paths>,
+    flows: Mutex<HashMap<u64, Flow>>,
+    next_flow: AtomicU64,
+    pub dns: Cache,
+    pub sessions: Sessions,
+    events: mpsc::Sender<Event>,
+    guest_failures: Mutex<u32>,
+    sent: AtomicU64,
+    received: AtomicU64,
+    stopped: AtomicBool,
+}
+
+impl Stack {
+    pub fn new(cfg: Config, servers: Option<Arc<dyn Servers>>, store: Arc<dpi::Store>) -> Arc<Self> {
+        let (events, queue) = mpsc::channel(512);
+        tokio::spawn(report(queue));
+        Arc::new(Self {
+            cfg: RwLock::new(Arc::new(cfg)),
+            servers,
+            store,
+            names: Mutex::default(),
+            dead_direct: Mutex::default(),
+            quic_refused: Mutex::default(),
+            paths: Mutex::default(),
+            flows: Mutex::default(),
+            next_flow: AtomicU64::new(0),
+            dns: Cache::default(),
+            sessions: Sessions::default(),
+            events,
+            guest_failures: Mutex::new(0),
+            sent: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
+        })
+    }
+
+    pub fn config(&self) -> Arc<Config> {
+        self.cfg.read().unwrap().clone()
+    }
+
+    /// Applies new settings; `dropped` are servers whose connections are to be closed.
+    pub fn update(&self, change: impl FnOnce(&mut Config), dropped: &[String]) {
+        let moved = {
+            let mut cfg = self.cfg.write().unwrap();
+            let mut new = (**cfg).clone();
+            change(&mut new);
+            let moved = new.network != cfg.network;
+            *cfg = Arc::new(new);
+            moved
+        };
+        if moved {
+            // Sockets of the previous network are dead, but nobody will tell the applications.
+            self.names.lock().unwrap().clear();
+            self.dead_direct.lock().unwrap().clear();
+            self.dns.clear();
+            self.paths.lock().unwrap().clear();
+            if let Some(servers) = &self.servers {
+                servers.network_changed();
+            }
+            self.close_dns_sessions();
+            self.drop_flows(|_| true);
+        } else if !dropped.is_empty() {
+            self.drop_flows(|key| !key.is_empty() && dropped.iter().any(|dropped| dropped == key));
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.close_dns_sessions();
+        self.drop_flows(|_| true);
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    pub fn traffic(&self) -> (u64, u64) {
+        (self.sent.load(Ordering::Relaxed), self.received.load(Ordering::Relaxed))
+    }
+
+    // ---- Connections that are open ----
+
+    fn track(&self, key: &str) -> (u64, watch::Receiver<bool>) {
+        let id = self.next_flow.fetch_add(1, Ordering::Relaxed);
+        let (close, closed) = watch::channel(self.stopped());
+        self.flows.lock().unwrap().insert(id, Flow { key: key.to_owned(), close });
+        (id, closed)
+    }
+
+    /// Closes connections so that applications connect again now instead of waiting for a timeout.
+    fn drop_flows(&self, matches: impl Fn(&str) -> bool) {
+        for flow in self.flows.lock().unwrap().values() {
+            if matches(&flow.key) {
+                let _ = flow.close.send(true);
+            }
+        }
+    }
+
+    // ---- Telemetry ----
+
+    pub fn emit(&self, mut event: Event) {
+        let cfg = self.config();
+        if !cfg.guests.is_empty() {
+            self.guest_event(&cfg, &event);
+            return;
+        }
+        event.ts = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        let _ = self.events.try_send(event);
+    }
+
+    /// A guest has no application to pick a server, so three failures in a row take the next one.
+    fn guest_event(&self, cfg: &Config, event: &Event) {
+        if event.route.strip_prefix("VPN:") != Some(&cfg.server) {
+            return;
+        }
+        let mut failures = self.guest_failures.lock().unwrap();
+        match event.outcome {
+            "ok" if event.rx_bytes > 0 => *failures = 0,
+            "connect_fail" | "timeout" => *failures += 1,
+            "blackhole" if event.proto == "tcp" => *failures += 1,
+            _ => {}
+        }
+        if *failures >= 3 {
+            *failures = 0;
+            if let Some(at) = cfg.guests.iter().position(|key| *key == cfg.server) {
+                let next = cfg.guests[(at + 1) % cfg.guests.len()].clone();
+                self.update(|cfg| cfg.server = next, &[]);
+            }
+        }
+    }
+
+    // ---- Names ----
+
+    pub fn remember(&self, ip: IpAddr, domain: &str) {
+        let mut names = self.names.lock().unwrap();
+        if names.get(&ip).is_some_and(|known| **known == *domain) {
+            return;
+        }
+        if names.len() >= 8192 {
+            names.clear();
+        }
+        names.insert(ip, domain.into());
+    }
+
+    fn name_of(&self, ip: IpAddr) -> String {
+        self.names.lock().unwrap().get(&ip).map(|name| name.to_string()).unwrap_or_default()
+    }
+
+    async fn route(&self, udp: bool, flow: FlowAddresses, domain: &str, cfg: &Config) -> (String, Route) {
+        if cfg.guests.is_empty() {
+            return hooks::route(udp, flow.source, flow.destination, domain.to_owned()).await;
+        }
+        let kind = if matches!(cfg.server.as_str(), "" | "direct" | "block") { Kind::Block } else { Kind::Vpn };
+        ("guest".to_owned(), Route::to(kind, &cfg.server))
+    }
+
+    // ---- TCP ----
+
+    async fn tcp(self: &Arc<Self>, flow: FlowAddresses, first: Vec<u8>) -> Option<HostTcp> {
+        let cfg = self.config();
+        let (ip, port) = (flow.destination.ip().to_canonical(), flow.destination.port());
+        if port == 53 && (ip == TUN_DNS || cfg.root) {
+            let (near, far) = tokio::io::duplex(8 * 1024);
+            tokio::spawn(self.clone().serve_dns_over_tcp(Prefixed { first, inner: far }));
+            let (id, close) = self.track("");
+            let stream = Relay::new(self.clone(), id, Box::new(net::Pipe(near)), Vec::new(), None, None);
+            return Some(HostTcp { stream: Box::new(stream), close });
+        }
+        if port == 853 && ip == TUN_DNS {
+            return None;
+        }
+        let seen = sniff::client_hello(&first).map(|hello| hello.name).or_else(|| sniff::http_host(&first));
+        let domain = match seen {
+            Some(name) => {
+                self.remember(ip, &name);
+                name
+            }
+            None => self.name_of(ip),
+        };
+        let (pkg, mut route) = self.route(false, flow, &domain, &cfg).await;
+
+        // While only the allowed sites open, inspection is not what stands in the way.
+        if cfg.whitelist && route.kind == Kind::Bypass {
+            route.kind = if route.server.is_empty() { Kind::Direct } else { Kind::Vpn };
+        }
+        if route.kind == Kind::Block {
+            return None;
+        }
+
+        // A server resolves the name itself: it sees the site from its own side.
+        let target = if domain.is_empty() || !cfg.guests.is_empty() {
+            Target::new(TargetAddr::Ip(ip), port, Network::Tcp)
+        } else {
+            target(&domain, port, Network::Tcp)
+        };
+        let start = Instant::now();
+        let mut strategy = String::new();
+        let mut key = String::new();
+        let hello = sniff::hello_complete(&first).then_some(&first[..]);
+        let opened = match route.kind {
+            Kind::Vpn if route.server.is_empty() => Err("no vpn server selected".to_owned()),
+            Kind::Vpn => {
+                let keys = self.candidates(&route.server, route.pinned);
+                key.clone_from(&keys[0]);
+                self.open_raced(&keys, &target, hello).await
+            }
+            Kind::Bypass => {
+                strategy = Some(route.strategy.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| self.store.get(&cfg.network, &domain))
+                    .unwrap_or_else(|| "oob-midsld".to_owned());
+                self.bypass(flow.destination, dpi::find(&strategy), &first).await
+            }
+            _ => {
+                let addr = self.direct_addr(flow.destination, &domain, &cfg).await;
+                let hedge = !route.pinned
+                    && cfg.guests.is_empty()
+                    && self.servers.is_some()
+                    && !matches!(cfg.server.as_str(), "" | "direct" | "block");
+                match hello.filter(|_| hedge) {
+                    Some(hello) => {
+                        let host = if domain.is_empty() { ip.to_string() } else { domain.clone() };
+                        let keys = self.candidates(&cfg.server, false);
+                        self.open_direct(addr, &host, &target, hello, &keys).await
+                    }
+                    None => net::dial_tcp(addr, Duration::from_secs(8))
+                        .await
+                        .map(|stream| Opened { key: String::new(), stream: Box::new(stream), first: Vec::new() })
+                        .map_err(|e| describe(&e)),
+                }
+            }
+        };
+        let latency = start.elapsed().as_millis() as u64;
+        if let Ok(opened) = &opened {
+            key.clone_from(&opened.key);
+        }
+        let label = if key.is_empty() { route.kind.label().to_owned() } else { format!("VPN:{key}") };
+        let mut event = Event {
+            pkg,
+            domain,
+            dst_ip: ip.to_string(),
+            dst_port: port,
+            proto: "tcp",
+            route: label,
+            strategy,
+            latency_ms: latency,
+            ..Event::default()
+        };
+        let Opened { mut stream, first: answer, .. } = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                let lower = error.to_ascii_lowercase();
+                event.outcome = if lower.contains("timeout") {
+                    "timeout"
+                } else if lower.contains("reset") {
+                    "rst"
+                } else {
+                    "connect_fail"
+                };
+                event.error = error;
+                self.emit(event);
+                return None;
+            }
+        };
+        event.error = format!("init={}", first.len());
+        let (id, close) = self.track(&key);
+        let pulse = (!key.is_empty()).then(|| self.pulse_of(&key));
+        let answered = !answer.is_empty();
+        let sent = answered || route.kind == Kind::Bypass && key.is_empty();
+        if !sent && !first.is_empty() {
+            let written = async {
+                stream.write_all(&first).await?;
+                stream.flush().await
+            };
+            if let Err(error) = written.await {
+                self.flows.lock().unwrap().remove(&id);
+                event.outcome = "rst";
+                event.error = describe(&error);
+                self.emit(event);
+                return None;
+            }
+            if let Some(pulse) = &pulse {
+                pulse.sent();
+            }
+        }
+        let relay = Relay::new(self.clone(), id, stream, answer, pulse, Some(event));
+        relay.seen.tx.store(first.len() as u64, Ordering::Relaxed);
+        self.sent.fetch_add(first.len() as u64, Ordering::Relaxed);
+        if !key.is_empty() && !answered && !first.is_empty() {
+            // Protocols that cannot be safely repeated still tell that the server is silent.
+            let (seen, stack) = (Arc::downgrade(&relay.seen), Arc::downgrade(self));
+            tokio::spawn(async move {
+                sleep(STALL_AFTER).await;
+                if let (Some(seen), Some(stack)) = (seen.upgrade(), stack.upgrade()) {
+                    if seen.rx.load(Ordering::Relaxed) == 0 {
+                        stack.note_fail(&key, "tcp");
+                    } else {
+                        stack.note_ok(&key, Duration::ZERO);
+                    }
+                }
+            });
+        }
+        Some(HostTcp { stream: Box::new(relay), close })
+    }
+
+    async fn bypass(&self, addr: SocketAddr, strategy: dpi::Strategy, first: &[u8]) -> Result<Opened, String> {
+        let mut stream = net::dial_tcp(addr, Duration::from_secs(8)).await.map_err(|e| describe(&e))?;
+        let stream: BoxedTransportStream = if first.is_empty() {
+            dpi::wrap(stream, strategy)
+        } else {
+            dpi::send_first(&mut stream, first, strategy).await.map_err(|e| describe(&e))?;
+            Box::new(stream)
+        };
+        Ok(Opened { key: String::new(), stream, first: Vec::new() })
+    }
+
+    /// Replaces an IPv6 address on a network without IPv6: such addresses stay in the memory of applications after
+    /// a change of network.
+    async fn direct_addr(self: &Arc<Self>, addr: SocketAddr, domain: &str, cfg: &Config) -> SocketAddr {
+        let ip = addr.ip().to_canonical();
+        if ip.is_ipv6() && !cfg.ipv6 && !domain.is_empty() {
+            if let Some(v4) = dns::first_v4(self, domain).await {
+                return SocketAddr::new(v4, addr.port());
+            }
+        }
+        SocketAddr::new(ip, addr.port())
+    }
+
+    // ---- UDP ----
+
+    async fn udp(self: &Arc<Self>, mut flow: HostUdpFlow) -> UdpServed {
+        let addresses = flow.addresses();
+        let (ip, port) = (addresses.destination.ip().to_canonical(), addresses.destination.port());
+        if port == 53 {
+            self.serve_dns(flow).await;
+            return UdpServed::Done;
+        }
+        let pair = (addresses.source, addresses.destination);
+        if port == 443 {
+            let mut refused = self.quic_refused.lock().unwrap();
+            match refused.get(&pair) {
+                Some(at) if at.elapsed() < QUIC_REFUSED_FOR => return UdpServed::Unreachable,
+                Some(_) => drop(refused.remove(&pair)),
+                None => {}
+            }
+        }
+        let cfg = self.config();
+        let domain = self.name_of(ip);
+        let (pkg, route) = self.route(true, addresses, &domain, &cfg).await;
+        let mut kind = route.kind;
+        if port == 443 {
+            // QUIC inside a TCP tunnel encrypts and confirms everything twice, and many servers refuse it. Told
+            // that nobody listens, the application takes TCP at once.
+            let host = if domain.is_empty() { ip.to_string() } else { domain.clone() };
+            let refuse = route.drop_quic
+                || kind == Kind::Vpn
+                || !cfg.whitelist && kind == Kind::Bypass
+                || kind == Kind::Direct
+                    && !route.pinned
+                    && (!self.direct_ok(&host) || !cfg.ipv6 && ip.is_ipv6());
+            if refuse {
+                let mut refused = self.quic_refused.lock().unwrap();
+                if refused.len() >= 2048 {
+                    refused.clear();
+                }
+                refused.insert(pair, Instant::now());
+                return UdpServed::Unreachable;
+            }
+        }
+        if kind == Kind::Bypass {
+            kind = if cfg.whitelist && !route.server.is_empty() { Kind::Vpn } else { Kind::Direct };
+        }
+        let mut event = Event {
+            pkg,
+            domain,
+            dst_ip: ip.to_string(),
+            dst_port: port,
+            proto: "udp",
+            route: kind.label().to_owned(),
+            ..Event::default()
+        };
+        let mut key = String::new();
+        let remote = match (kind, &self.servers) {
+            (Kind::Direct, _) => net::dial_udp(SocketAddr::new(ip, port))
+                .await
+                .map(|socket| Arc::new(Direct(socket)) as Arc<dyn crate::engine::Datagrams>)
+                .map_err(|e| describe(&e)),
+            (Kind::Vpn, Some(servers)) if !route.server.is_empty() => {
+                key = self.candidates(&route.server, route.pinned).swap_remove(0);
+                event.route = format!("VPN:{key}");
+                let target = Target::new(TargetAddr::Ip(ip), port, Network::Udp);
+                timeout(Duration::from_secs(8), servers.open_udp(&key, &target))
+                    .await
+                    .unwrap_or_else(|_| Err("timeout: no answer from the server".to_owned()))
+            }
+            _ => return UdpServed::Done,
+        };
+        let remote = match remote {
+            Ok(remote) => remote,
+            Err(error) => {
+                event.outcome = "connect_fail";
+                event.error = error;
+                self.emit(event);
+                return UdpServed::Done;
+            }
+        };
+
+        let (id, mut close) = self.track(&key);
+        let seen = Seen::default();
+        let last = Mutex::new(Tick::now());
+        let replies = flow.replies();
+        let up = async {
+            while let Some(datagram) = flow.recv().await {
+                if !remote.send(&datagram).await {
+                    return;
+                }
+                *last.lock().unwrap() = Tick::now();
+                seen.tx.fetch_add(datagram.len() as u64, Ordering::Relaxed);
+                self.sent.fetch_add(datagram.len() as u64, Ordering::Relaxed);
+            }
+        };
+        let down = async {
+            while let Some(datagram) = remote.recv().await {
+                let len = datagram.len() as u64;
+                if !replies.send(datagram.into()).await {
+                    return;
+                }
+                *last.lock().unwrap() = Tick::now();
+                seen.rx.fetch_add(len, Ordering::Relaxed);
+                self.received.fetch_add(len, Ordering::Relaxed);
+            }
+        };
+        let idle = async {
+            loop {
+                let until = *last.lock().unwrap() + UDP_IDLE;
+                if Tick::now() >= until {
+                    return;
+                }
+                sleep_until(until).await;
+            }
+        };
+        tokio::select! {
+            () = up => {}
+            () = down => {}
+            () = idle => {}
+            _ = close.wait_for(|closed| *closed) => {}
+        }
+        self.flows.lock().unwrap().remove(&id);
+        self.finish(event, &seen);
+        UdpServed::Done
+    }
+
+    fn finish(&self, mut event: Event, seen: &Seen) {
+        event.tx_bytes = seen.tx.load(Ordering::Relaxed);
+        event.rx_bytes = seen.rx.load(Ordering::Relaxed);
+        event.outcome = if event.tx_bytes > 0 && event.rx_bytes == 0 { "blackhole" } else { "ok" };
+        self.emit(event);
+    }
+}
+
+struct Direct(tokio::net::UdpSocket);
+
+#[async_trait::async_trait]
+impl crate::engine::Datagrams for Direct {
+    async fn send(&self, payload: &[u8]) -> bool {
+        // A datagram too large for the way is lost, as it would be without us; a dead socket ends the flow.
+        match self.0.send(payload).await {
+            Ok(_) => true,
+            Err(e) => e.raw_os_error() == Some(libc::EMSGSIZE),
+        }
+    }
+    async fn recv(&self) -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        loop {
+            self.0.readable().await.ok()?;
+            buf.reserve(2048);
+            // One datagram may be up to 64 KB; most are small, so the buffer grows only when needed.
+            let mut len: libc::c_int = 0;
+            // SAFETY: FIONREAD writes one int.
+            unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&self.0), libc::FIONREAD as _, &mut len) };
+            buf.reserve((len.max(0) as usize).max(2048));
+            match self.0.try_recv_buf(&mut buf) {
+                Ok(_) => return Some(buf),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+/// Gives the applications' connections to the stack.
+pub struct Host(pub Arc<Stack>);
+
+#[async_trait::async_trait]
+impl FlowHost for Host {
+    async fn open_tcp(&self, flow: FlowAddresses, first: Vec<u8>) -> Option<HostTcp> {
+        self.0.tcp(flow, first).await
+    }
+    async fn serve_udp(&self, flow: HostUdpFlow) -> UdpServed {
+        self.0.udp(flow).await
+    }
+}
+
+async fn report(mut queue: mpsc::Receiver<Event>) {
+    let mut batch: Vec<Event> = Vec::new();
+    let mut urgent = false;
+    // The timer runs only while something is waiting to be sent: an idle phone must not be woken up.
+    let timer = sleep(Duration::ZERO);
+    tokio::pin!(timer);
+    loop {
+        let flush = tokio::select! {
+            event = queue.recv() => match event {
+                Some(event) => {
+                    let bad = event.outcome != "ok";
+                    batch.push(event);
+                    if bad && !urgent {
+                        urgent = true;
+                        timer.as_mut().reset(Tick::now() + Duration::from_millis(150));
+                    } else if batch.len() == 1 {
+                        timer.as_mut().reset(Tick::now() + Duration::from_secs(3));
+                    }
+                    batch.len() >= 64
+                }
+                None => {
+                    send(&mut batch).await;
+                    return;
+                }
+            },
+            () = &mut timer, if !batch.is_empty() => true,
+        };
+        if flush {
+            urgent = false;
+            send(&mut batch).await;
+        }
+    }
+}
+
+async fn send(batch: &mut Vec<Event>) {
+    if let Ok(json) = serde_json::to_string(&batch) {
+        if !batch.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || hooks::telemetry(&json)).await;
+        }
+    }
+    batch.clear();
+}
+
+// ---- Streams ----
+
+#[derive(Default)]
+pub struct Seen {
+    tx: AtomicU64,
+    rx: AtomicU64,
+}
+
+/// The far end of a connection: counts bytes, listens to the pulse of the server and reports how it ended.
+struct Relay {
+    stack: Arc<Stack>,
+    id: u64,
+    inner: BoxedTransportStream,
+    /// The beginning of the answer, already read.
+    first: io::Cursor<Vec<u8>>,
+    seen: Arc<Seen>,
+    pulse: Option<Arc<Pulse>>,
+    event: Option<Event>,
+}
+
+impl Relay {
+    fn new(
+        stack: Arc<Stack>,
+        id: u64,
+        inner: BoxedTransportStream,
+        first: Vec<u8>,
+        pulse: Option<Arc<Pulse>>,
+        event: Option<Event>,
+    ) -> Self {
+        Self { stack, id, inner, first: io::Cursor::new(first), seen: Arc::default(), pulse, event }
+    }
+
+    fn got(&self, n: u64) {
+        self.seen.rx.fetch_add(n, Ordering::Relaxed);
+        self.stack.received.fetch_add(n, Ordering::Relaxed);
+        if let Some(pulse) = &self.pulse {
+            pulse.got();
+        }
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stack.flows.lock().unwrap().remove(&self.id);
+        if let Some(event) = self.event.take() {
+            self.stack.finish(event, &self.seen);
+        }
+    }
+}
+
+impl AsyncRead for Relay {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        if !self.first.get_ref().is_empty() {
+            let at = self.first.position() as usize;
+            let n = buf.remaining().min(self.first.get_ref().len() - at);
+            buf.put_slice(&self.first.get_ref()[at..at + n]);
+            self.first.set_position((at + n) as u64);
+            if at + n == self.first.get_ref().len() {
+                self.first = io::Cursor::default();
+            }
+        } else if Pin::new(&mut self.inner).poll_read(cx, buf)?.is_pending() {
+            return Poll::Pending;
+        }
+        let n = (buf.filled().len() - before) as u64;
+        if n > 0 {
+            self.got(n);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Relay {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = written {
+            self.seen.tx.fetch_add(n as u64, Ordering::Relaxed);
+            self.stack.sent.fetch_add(n as u64, Ordering::Relaxed);
+            if let Some(pulse) = &self.pulse {
+                pulse.sent();
+            }
+        }
+        written
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl TransportStream for Relay {
+    fn poll_read_direct(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        self.poll_read(cx, buf)
+    }
+    fn poll_write_direct(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.poll_write(cx, buf)
+    }
+}
+
+/// A stream whose first bytes have already been read.
+struct Prefixed<S> {
+    first: Vec<u8>,
+    inner: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if self.first.is_empty() {
+            return Pin::new(&mut self.inner).poll_read(cx, buf);
+        }
+        let n = buf.remaining().min(self.first.len());
+        buf.put_slice(&self.first[..n]);
+        self.first.drain(..n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
