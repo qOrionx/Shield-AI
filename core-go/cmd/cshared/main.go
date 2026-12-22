@@ -44,7 +44,6 @@ static void call_telemetry(const char* json_batch) {
 import "C"
 
 import (
-	"encoding/json"
 	"unsafe"
 
 	"avtoshield-core/pkg/protect"
@@ -79,7 +78,7 @@ func AvtoShieldRegisterCallbacks(
 		return C.GoString(res)
 	})
 
-	protect.SetRouteFunc(func(pkg, domain, dstIP string, dstPort int, proto string) (string, string, string, bool) {
+	protect.SetRouteFunc(func(pkg, domain, dstIP string, dstPort int, proto string) protocol.RouteDecision {
 		cPkg := C.CString(pkg)
 		cDom := C.CString(domain)
 		cDst := C.CString(dstIP)
@@ -90,15 +89,10 @@ func AvtoShieldRegisterCallbacks(
 		defer C.free(unsafe.Pointer(cPro))
 		res := C.call_select_route(cPkg, cDom, cDst, C.int(dstPort), cPro)
 		if res == nil {
-			return "BLOCK", "", "", false
+			return protocol.RouteDecision{Kind: protocol.RouteBlock}
 		}
 		defer C.free(unsafe.Pointer(res))
-		raw := C.GoString(res)
-		var dec protocol.RouteDecision
-		if err := json.Unmarshal([]byte(raw), &dec); err != nil {
-			return "BLOCK", "", "", false
-		}
-		return string(dec.Kind), dec.ServerKey, dec.DpiStrategy, dec.DropQuic
+		return protocol.ParseRoute(C.GoString(res))
 	})
 
 	protect.SetTelemetrySink(func(jsonBatch string) {

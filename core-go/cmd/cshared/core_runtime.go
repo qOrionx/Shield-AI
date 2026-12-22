@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -82,6 +83,7 @@ func (rt *Runtime) Handle(rawCmd []byte) []byte {
 		rt.proxy = nil
 		st := rt.tunStack
 		rt.tunStack = nil
+		net.DefaultResolver = &net.Resolver{}
 		eng := rt.eng
 		rt.eng = nil
 		rt.mu.Unlock()
@@ -150,6 +152,8 @@ func (rt *Runtime) Handle(rawCmd []byte) []byte {
 			Mode          protocol.NetworkMode `json:"mode"`
 			DefaultVpnKey string               `json:"defaultVpnKey"`
 			HasIPv6       bool                 `json:"hasIpv6"`
+			RootMode      bool                 `json:"rootMode"`
+			OwnHosts      []string             `json:"ownHosts"`
 		}
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
 			return marshalErr(err)
@@ -171,11 +175,15 @@ func (rt *Runtime) Handle(rawCmd []byte) []byte {
 			NetworkID:   rt.netID,
 			NetworkMode: p.Mode,
 			HasIPv6:     p.HasIPv6, SplitDNS: p.SplitDNS, DefaultKey: p.DefaultVpnKey,
+			RootMode: p.RootMode, OwnHosts: p.OwnHosts,
 		}, rt.eng, rt.dpiStore)
 		if err != nil {
 			return marshalErr(err)
 		}
 		rt.tunStack = st
+		if p.RootMode {
+			net.DefaultResolver = st.OwnResolver()
+		}
 		return marshalOK(map[string]any{"started": true})
 
 	case "update_tun":
@@ -187,6 +195,9 @@ func (rt *Runtime) Handle(rawCmd []byte) []byte {
 			RemoteDNS     string               `json:"remoteDns"`
 			DefaultVpnKey string               `json:"defaultVpnKey"`
 			HasIPv6       *bool                `json:"hasIpv6"`
+			Standby       []string             `json:"standby"`
+			Dropped       []string             `json:"dropped"`
+			OwnHosts      []string             `json:"ownHosts"`
 		}
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
 			return marshalErr(err)
@@ -198,9 +209,34 @@ func (rt *Runtime) Handle(rawCmd []byte) []byte {
 		st := rt.tunStack
 		rt.mu.Unlock()
 		if st != nil {
-			st.UpdateConfig(p.Mode, p.NetworkID, p.LocalDNS, p.RemoteDNS, p.DefaultVpnKey, p.HasIPv6, p.SplitDNS)
+			st.SetOwnHosts(p.OwnHosts)
+			st.UpdateConfig(p.Mode, p.NetworkID, p.LocalDNS, p.RemoteDNS, p.DefaultVpnKey, p.HasIPv6, p.SplitDNS, p.Standby, p.Dropped)
 		}
 		return marshalOK(map[string]any{"updated": true})
+
+	case "open_ports":
+		var p struct {
+			Hosts     []string `json:"hosts"`
+			Ports     []int    `json:"ports"`
+			TimeoutMs int      `json:"timeoutMs"`
+		}
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil || len(p.Hosts) != len(p.Ports) {
+			return marshalErr(fmt.Errorf("invalid addresses"))
+		}
+		return marshalOK(probe.OpenPorts(p.Hosts, p.Ports, time.Duration(p.TimeoutMs)*time.Millisecond))
+
+	case "last_answer":
+		var p struct {
+			Key string `json:"key"`
+		}
+		_ = json.Unmarshal(cmd.Payload, &p)
+		rt.mu.Lock()
+		st := rt.tunStack
+		rt.mu.Unlock()
+		if st == nil {
+			return marshalOK(-1)
+		}
+		return marshalOK(st.LastAnswerMs(p.Key))
 
 	case "guest_stats":
 		rt.mu.Lock()
@@ -286,6 +322,7 @@ func (rt *Runtime) Handle(rawCmd []byte) []byte {
 		rt.proxy = nil
 		st := rt.tunStack
 		rt.tunStack = nil
+		net.DefaultResolver = &net.Resolver{}
 		rt.mu.Unlock()
 		if st != nil {
 			_ = st.Close()

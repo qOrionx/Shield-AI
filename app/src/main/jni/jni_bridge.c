@@ -27,20 +27,28 @@ static jmethodID g_mid_route = NULL;
 static jmethodID g_mid_telemetry = NULL;
 static pthread_mutex_t g_cb_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static pthread_key_t g_attached;
+
 static JNIEnv* get_env(int* needs_detach) {
     *needs_detach = 0;
     if (!g_vm) return NULL;
     JNIEnv* env = NULL;
     jint res = (*g_vm)->GetEnv(g_vm, (void**)&env, JNI_VERSION_1_6);
     if (res == JNI_EDETACHED) {
-        if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != 0) {
+        /* Attaching creates a Java thread object: do it once per native thread, detach when the thread exits. */
+        JavaVMAttachArgs args = {JNI_VERSION_1_6, "avto-core", NULL};
+        if ((*g_vm)->AttachCurrentThreadAsDaemon(g_vm, &env, &args) != 0) {
             return NULL;
         }
-        *needs_detach = 1;
+        pthread_setspecific(g_attached, env);
     } else if (res != JNI_OK) {
         return NULL;
     }
     return env;
+}
+
+static void detach_thread(void* env) {
+    if (env && g_vm) (*g_vm)->DetachCurrentThread(g_vm);
 }
 
 static void maybe_detach(int needs_detach) {
@@ -142,6 +150,7 @@ static void jni_telemetry_cb(const char* json_batch) {
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     (void)reserved;
     g_vm = vm;
+    pthread_key_create(&g_attached, detach_thread);
     return JNI_VERSION_1_6;
 }
 

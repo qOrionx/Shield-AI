@@ -145,5 +145,6 @@ func ProbeURL(ctx context.Context, eng engine.ProxyEngine, dpiStore *dpi.Strateg
 		FinalURL:      finalURL,
 		BodySnippet:   snippet,
 		RegionBlocked: regionBlocked,
+		UserInfo:      resp.Header.Get("subscription-userinfo"),
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"avtoshield-core/pkg/protocol"
 )
 
 // Hooks holds platform callbacks registered by Android (VpnService.protect + UID resolution).
@@ -14,7 +16,7 @@ var (
 	mu            sync.RWMutex
 	protectFn     func(fd int) bool
 	resolveAppFn  func(proto int, srcIP string, srcPort int, dstIP string, dstPort int) string
-	routeFn       func(pkg, domain, dstIP string, dstPort int, proto string) (kind, serverKey, dpiStrategy string, dropQuic bool)
+	routeFn       func(pkg, domain, dstIP string, dstPort int, proto string) protocol.RouteDecision
 	telemetrySink func(jsonEvent string)
 )
 
@@ -33,7 +35,7 @@ func SetResolveApp(fn func(proto int, srcIP string, srcPort int, dstIP string, d
 }
 
 // SetRouteFunc installs the Brain route decision callback.
-func SetRouteFunc(fn func(pkg, domain, dstIP string, dstPort int, proto string) (kind, serverKey, dpiStrategy string, dropQuic bool)) {
+func SetRouteFunc(fn func(pkg, domain, dstIP string, dstPort int, proto string) protocol.RouteDecision) {
 	mu.Lock()
 	routeFn = fn
 	mu.Unlock()
@@ -69,12 +71,12 @@ func ResolveApp(proto int, srcIP string, srcPort int, dstIP string, dstPort int)
 }
 
 // SelectRoute asks the Brain how to forward a connection.
-func SelectRoute(pkg, domain, dstIP string, dstPort int, proto string) (kind, serverKey, dpiStrategy string, dropQuic bool) {
+func SelectRoute(pkg, domain, dstIP string, dstPort int, proto string) protocol.RouteDecision {
 	mu.RLock()
 	fn := routeFn
 	mu.RUnlock()
 	if fn == nil {
-		return "BLOCK", "", "", false
+		return protocol.RouteDecision{Kind: protocol.RouteBlock}
 	}
 	return fn(pkg, domain, dstIP, dstPort, proto)
 }

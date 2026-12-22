@@ -80,7 +80,9 @@ class GoCoreNative : ProxyEngineBackend {
     fun onSelectRoute(pkg: String, domain: String, dstIp: String, dstPort: Int, proto: String): String {
         val decision = callbacks?.selectRoute(pkg, domain, dstIp, dstPort, proto)
             ?: RouteDecision(RouteKind.BLOCK)
-        return json.encodeToString(RouteDecision.serializer(), decision)
+        // Called for every connection, hence a plain string; parsed by protocol.ParseRoute.
+        val flags = (if (decision.dropQuic) "q" else "") + (if (decision.pinned) "p" else "")
+        return "${decision.kind.name}|${decision.serverKey}|${decision.dpiStrategy}|$flags"
     }
 
     // Invoked by jni_bridge.c
@@ -155,7 +157,9 @@ class GoCoreNative : ProxyEngineBackend {
         mode: NetworkMode,
         defaultVpnKey: String,
         splitDns: Boolean,
-        hasIpv6: Boolean
+        hasIpv6: Boolean,
+        rootMode: Boolean,
+        ownHosts: List<String>
     ): Result<Unit> {
         val payload = buildJsonObject {
             put("tunFd", tunFd)
@@ -167,6 +171,8 @@ class GoCoreNative : ProxyEngineBackend {
             put("mode", mode.name)
             put("defaultVpnKey", defaultVpnKey)
             put("hasIpv6", hasIpv6)
+            put("rootMode", rootMode)
+            put("ownHosts", json.encodeToJsonElement(ownHosts))
         }
         return exec("start_tun", payload).map { }
     }
@@ -178,7 +184,10 @@ class GoCoreNative : ProxyEngineBackend {
         remoteDns: String,
         defaultVpnKey: String,
         splitDns: Boolean,
-        hasIpv6: Boolean?
+        hasIpv6: Boolean?,
+        standby: List<String>,
+        dropped: List<String>,
+        ownHosts: List<String>
     ) {
         val payload = buildJsonObject {
             put("splitDns", splitDns)
@@ -188,9 +197,25 @@ class GoCoreNative : ProxyEngineBackend {
             put("remoteDns", remoteDns)
             put("defaultVpnKey", defaultVpnKey)
             if (hasIpv6 != null) put("hasIpv6", hasIpv6)
+            put("standby", json.encodeToJsonElement(standby))
+            put("dropped", json.encodeToJsonElement(dropped))
+            put("ownHosts", json.encodeToJsonElement(ownHosts))
         }
         exec("update_tun", payload)
     }
+
+    override fun openPorts(targets: Collection<Pair<String, Int>>, timeoutMs: Int): Set<Pair<String, Int>> {
+        val list = targets.toList()
+        val data = exec("open_ports", buildJsonObject {
+            put("hosts", json.encodeToJsonElement(list.map { it.first }))
+            put("ports", json.encodeToJsonElement(list.map { it.second }))
+            put("timeoutMs", timeoutMs)
+        }).getOrNull() ?: return emptySet()
+        return data.jsonArray.mapNotNullTo(HashSet()) { list.getOrNull(it.jsonPrimitive.content.toInt()) }
+    }
+
+    override fun lastAnswerMs(key: String): Long? =
+        exec("last_answer", buildJsonObject { put("key", key) }).getOrNull()?.jsonPrimitive?.content?.toLongOrNull()?.takeIf { it >= 0 }
 
     fun detach(host: HostCallbacks) {
         if (callbacks === host) callbacks = null

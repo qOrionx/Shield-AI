@@ -29,7 +29,9 @@ interface ProxyEngineBackend {
         mode: NetworkMode,
         defaultVpnKey: String,
         splitDns: Boolean,
-        hasIpv6: Boolean = false
+        hasIpv6: Boolean = false,
+        rootMode: Boolean = false,
+        ownHosts: List<String> = emptyList()
     ): Result<Unit>
 
     fun updateTun(
@@ -39,8 +41,17 @@ interface ProxyEngineBackend {
         remoteDns: String,
         defaultVpnKey: String,
         splitDns: Boolean,
-        hasIpv6: Boolean? = null
+        hasIpv6: Boolean? = null,
+        standby: List<String> = emptyList(),
+        dropped: List<String> = emptyList(),
+        ownHosts: List<String> = emptyList()
     )
+
+    /** Which of the addresses accept a TCP connection. */
+    fun openPorts(targets: Collection<Pair<String, Int>>, timeoutMs: Int = 2500): Set<Pair<String, Int>>
+
+    /** Milliseconds since real traffic last came back through the server, or null. */
+    fun lastAnswerMs(key: String): Long?
 
     fun stopTun()
 

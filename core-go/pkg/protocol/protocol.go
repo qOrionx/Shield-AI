@@ -26,6 +26,7 @@ type RouteDecision struct {
 	ServerKey   string    `json:"serverKey,omitempty"`
 	DpiStrategy string    `json:"dpiStrategy,omitempty"`
 	DropQuic    bool      `json:"dropQuic,omitempty"`
+	Pinned      bool      `json:"pinned,omitempty"` // chosen by the user: never replace the server
 }
 
 // TelemetryEvent reports connection outcomes from the Go TUN router to the Kotlin Brain.
@@ -47,11 +48,11 @@ type TelemetryEvent struct {
 
 // ProbeRequest asks Go core to execute an HTTP/TLS probe via a chosen route.
 type ProbeRequest struct {
-	Mode      RouteKind `json:"mode"`                // DIRECT | DPI_BYPASS | VPN
-	ServerKey string    `json:"serverKey,omitempty"` // required if Mode == VPN
-	Strategy  string    `json:"strategy,omitempty"`  // optional for DPI_BYPASS
-	URL       string    `json:"url"`
-	TimeoutMs int       `json:"timeoutMs"`
+	Mode      RouteKind         `json:"mode"`                // DIRECT | DPI_BYPASS | VPN
+	ServerKey string            `json:"serverKey,omitempty"` // required if Mode == VPN
+	Strategy  string            `json:"strategy,omitempty"`  // optional for DPI_BYPASS
+	URL       string            `json:"url"`
+	TimeoutMs int               `json:"timeoutMs"`
 	ReadBody  bool              `json:"readBody"`
 	MaxBytes  int               `json:"maxBytes,omitempty"`
 	Headers   map[string]string `json:"headers,omitempty"`
@@ -65,6 +66,7 @@ type ProbeResult struct {
 	FinalURL      string `json:"finalUrl,omitempty"`
 	BodySnippet   string `json:"bodySnippet,omitempty"`
 	RegionBlocked bool   `json:"regionBlocked,omitempty"`
+	UserInfo      string `json:"userInfo,omitempty"` // subscription-userinfo header: traffic and expiry
 	Error         string `json:"error,omitempty"`
 }
 
