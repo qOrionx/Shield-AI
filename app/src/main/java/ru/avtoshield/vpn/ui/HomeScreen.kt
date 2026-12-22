@@ -106,7 +106,7 @@ fun HomeScreen(
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Rounded.Shield, null, tint = Emerald, modifier = Modifier.size(28.dp))
             Spacer(Modifier.width(8.dp))
-            Text("АвтоЩит", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+            Text("Щит AI", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
         }
         Guardian(visual, settings.festiveHat, onToggleVpn)
         val hasServers = servers.any { it.supported }
@@ -166,7 +166,7 @@ fun HomeScreen(
                 Text("Режим сети", fontWeight = FontWeight.SemiBold, color = TextPrimary)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "В режиме «Авто» АвтоЩит сам определяет, когда сеть пропускает только сайты из белого списка (БС).",
+                    "В режиме «Авто» Щит AI сам определяет, когда сеть пропускает только сайты из белого списка (БС).",
                     fontSize = 12.sp,
                     color = TextSecondary
                 )

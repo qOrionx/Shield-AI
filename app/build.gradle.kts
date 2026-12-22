@@ -25,7 +25,7 @@ android {
         debug {
             if (providers.gradleProperty("previewApp").isPresent) {
                 applicationIdSuffix = ".preview"
-                manifestPlaceholders["appLabel"] = "АвтоЩит Тест"
+                manifestPlaceholders["appLabel"] = "Щит AI Тест"
             }
         }
         release {
@@ -33,7 +33,7 @@ android {
             // Personal build: installs next to the original, not debuggable so that Android can compile it.
             if (providers.gradleProperty("personalApp").isPresent) {
                 applicationIdSuffix = ".plus"
-                manifestPlaceholders["appLabel"] = "АвтоЩит"
+                manifestPlaceholders["appLabel"] = "Щит AI"
                 signingConfig = signingConfigs.getByName("debug")
             }
             proguardFiles(

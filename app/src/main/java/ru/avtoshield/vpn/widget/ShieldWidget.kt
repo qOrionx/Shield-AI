@@ -176,7 +176,7 @@ object WidgetUpdater {
 
         val time = WidgetInfo.TIME in options.shown && on && data.sinceMs > 0
         val name = ServerName.of(data.server)
-        v.setTextViewText(R.id.w_server, if (!on) "АвтоЩит" else if (data.server.isBlank()) "Напрямую" else name.short)
+        v.setTextViewText(R.id.w_server, if (!on) "Щит AI" else if (data.server.isBlank()) "Напрямую" else name.short)
         val place = if (on) name.place else ""
         v.setTextViewText(R.id.w_place, place)
         v.setViewVisibility(R.id.w_place, if (place.isBlank()) View.GONE else View.VISIBLE)

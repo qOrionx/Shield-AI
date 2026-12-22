@@ -1,10 +1,10 @@
 <resources>
-    <string name="app_name">АвтоЩит</string>
-    <string name="vpn_channel_name">Статус АвтоЩит</string>
+    <string name="app_name">Щит AI</string>
+    <string name="vpn_channel_name">Статус Щит AI</string>
     <string name="vpn_channel_desc">Постоянное уведомление о работе VPN и быстрое переключение маршрута</string>
     <string name="action_stop">Стоп</string>
     <string name="action_not_loading">Не грузит</string>
-    <string name="share_add">Добавить в АвтоЩит</string>
-    <string name="widget_toggle">Включить или выключить АвтоЩит</string>
+    <string name="share_add">Добавить в Щит AI</string>
+    <string name="widget_toggle">Включить или выключить Щит AI</string>
     <string name="widget_about">Кнопка включения, сервер, время и скорость</string>
 </resources>

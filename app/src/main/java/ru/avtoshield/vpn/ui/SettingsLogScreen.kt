@@ -130,7 +130,7 @@ fun SettingsLogScreen(vm: MainViewModel) {
                                 val clip = context.getSystemService(android.content.ClipboardManager::class.java).primaryClip
                                 vm.offer(clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty())
                             }, modifier = Modifier.fillMaxWidth()) { Text("Вставить из буфера") }
-                            Text("Скопируйте в Telegram сообщение со ссылкой или сервером, остальное АвтоЩит определит сам.",
+                            Text("Скопируйте в Telegram сообщение со ссылкой или сервером, остальное Щит AI определит сам.",
                                 fontSize = 12.sp, color = TextSecondary)
                             Spacer(Modifier.height(8.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -364,7 +364,7 @@ fun SettingsLogScreen(vm: MainViewModel) {
                             Text("О приложении", fontWeight = FontWeight.SemiBold, color = TextPrimary)
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                "АвтоЩит v${BuildConfig.VERSION_NAME}",
+                                "Щит AI v${BuildConfig.VERSION_NAME}",
                                 fontSize = 13.sp,
                                 color = TextPrimary
                             )
