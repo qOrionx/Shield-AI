@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android" android:id="@+id/w_root" android:layout_width="match_parent" android:layout_height="match_parent" android:padding="2dp">
+    <FrameLayout android:id="@+id/w_button" android:layout_width="match_parent" android:layout_height="match_parent" android:foreground="@drawable/widget_ripple" android:contentDescription="@string/widget_toggle">
+        <ImageView android:id="@+id/w_circle" android:layout_width="match_parent" android:layout_height="match_parent" android:importantForAccessibility="no" android:scaleType="fitCenter" android:src="@drawable/ic_widget_circle"/>
+        <ImageView android:id="@+id/w_power" android:layout_width="match_parent" android:layout_height="match_parent" android:importantForAccessibility="no" android:scaleType="fitCenter" android:src="@drawable/ic_widget_power"/>
+    </FrameLayout>
+</FrameLayout>

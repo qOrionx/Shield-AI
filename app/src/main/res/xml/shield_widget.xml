@@ -1,0 +1,13 @@
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="180dp" android:minHeight="110dp"
+    android:targetCellWidth="3" android:targetCellHeight="2"
+    android:minResizeWidth="40dp" android:minResizeHeight="40dp"
+    android:maxResizeWidth="1000dp" android:maxResizeHeight="1000dp"
+    android:resizeMode="horizontal|vertical"
+    android:updatePeriodMillis="0"
+    android:initialLayout="@layout/widget_card"
+    android:previewLayout="@layout/widget_card"
+    android:configure="ru.avtoshield.vpn.widget.WidgetSetupActivity"
+    android:description="@string/widget_about"
+    android:widgetFeatures="reconfigurable|configuration_optional"
+    android:widgetCategory="home_screen" />

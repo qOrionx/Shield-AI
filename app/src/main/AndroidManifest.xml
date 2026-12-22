@@ -15,6 +15,7 @@
     <uses-permission android:name="com.android.permission.GET_INSTALLED_APPS" />
 
     <application
+        android:usesCleartextTraffic="true"
         android:name=".AvtoShieldApp"
         android:allowBackup="false"
         android:icon="@drawable/ic_avtoshield"
@@ -30,6 +31,12 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- "Share" in a messenger: a subscription link or servers -->
+            <intent-filter android:label="@string/share_add">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
 
@@ -58,11 +65,33 @@
         </service>
 
         <receiver
+            android:name=".widget.ShieldWidget"
+            android:exported="false"
+            android:label="${appLabel}">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/shield_widget" />
+        </receiver>
+
+        <activity
+            android:name=".widget.WidgetSetupActivity"
+            android:exported="true"
+            android:excludeFromRecents="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+
+        <receiver
             android:name=".vpn.BootReceiver"
             android:enabled="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
 

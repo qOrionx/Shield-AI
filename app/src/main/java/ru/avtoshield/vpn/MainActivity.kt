@@ -3,7 +3,6 @@ package ru.avtoshield.vpn
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
-import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -27,6 +26,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import ru.avtoshield.vpn.vpn.AvtoShieldVpnService
 import ru.avtoshield.vpn.ui.AppsScreen
 import ru.avtoshield.vpn.ui.HomeScreen
 import ru.avtoshield.vpn.ui.MainViewModel
@@ -39,11 +39,25 @@ class MainActivity : ComponentActivity() {
 
     private val vm: MainViewModel by viewModels()
 
+    private fun takeShared(intent: android.content.Intent?) {
+        if (intent?.action != android.content.Intent.ACTION_SEND) return
+        intent.getStringExtra(android.content.Intent.EXTRA_TEXT)?.let(vm::offer)
+        intent.action = android.content.Intent.ACTION_MAIN // do not offer the same again after a rotation
+        intent.removeExtra(android.content.Intent.EXTRA_TEXT)
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        takeShared(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        takeShared(intent)
 
         setContent {
             AvtoShieldTheme {
+                ru.avtoshield.vpn.ui.OfferDialog(vm)
                 var tab by rememberSaveable { mutableIntStateOf(0) }
 
                 val vpnPermissionLauncher = rememberLauncherForActivityResult(
@@ -84,7 +98,7 @@ class MainActivity : ComponentActivity() {
                     if (vm.vpnRunning.value) {
                         vm.stopVpn()
                     } else {
-                        val prep = VpnService.prepare(this@MainActivity)
+                        val prep = AvtoShieldVpnService.consent(this@MainActivity)
                         if (prep != null) {
                             vpnPermissionLauncher.launch(prep)
                         } else {
@@ -129,6 +143,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        (application as AvtoShieldApp).brain.retryEmptySubscriptions()
         vm.refreshInstalledApps()
     }
 }

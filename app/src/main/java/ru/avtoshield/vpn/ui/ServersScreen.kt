@@ -91,6 +91,7 @@ fun ServersScreen(vm: MainViewModel) {
             ) {
                 FilterChip(selected = tagFilter == null, onClick = { tagFilter = null }, label = { Text("Все") })
                 FilterChip(selected = tagFilter == ServerTag.WHITELIST, onClick = { tagFilter = ServerTag.WHITELIST }, label = { Text("БС") })
+                FilterChip(selected = tagFilter == ServerTag.BRIDGE, onClick = { tagFilter = ServerTag.BRIDGE }, label = { Text("Мосты") })
                 FilterChip(selected = tagFilter == ServerTag.GEMINI, onClick = { tagFilter = ServerTag.GEMINI }, label = { Text("Gemini") })
                 FilterChip(selected = tagFilter == ServerTag.YOUTUBE, onClick = { tagFilter = ServerTag.YOUTUBE }, label = { Text("YouTube") })
                 FilterChip(selected = tagFilter == ServerTag.AUTO, onClick = { tagFilter = ServerTag.AUTO }, label = { Text("Авто") })
@@ -166,6 +167,7 @@ fun ServersScreen(vm: MainViewModel) {
                                             ServerTag.YOUTUBE -> Triple("YouTube", Emerald, EmeraldSoft)
                                             ServerTag.AUTO -> Triple("Авто", TextSecondary, BorderDark)
                                             ServerTag.GAMING -> Triple("Игры", Emerald, EmeraldSoft)
+                                            ServerTag.BRIDGE -> Triple("Мост", Indigo, IndigoSoft)
                                         }
                                         Surface(shape = RoundedCornerShape(6.dp), color = bg) {
                                             Text(txt, fontSize = 10.sp, color = fg, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))

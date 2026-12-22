@@ -78,7 +78,9 @@ fun HomeScreen(
     val netLabel by vm.networkLabel.collectAsState()
     val scanning by vm.scanning.collectAsState()
     val scanProgress by vm.scanProgress.collectAsState()
-    val wlCheckStatus by vm.wlCheckStatus.collectAsState()
+    val wlStatus by vm.wlCheckStatus.collectAsState()
+    val huntStatus by vm.huntStatus.collectAsState()
+    val wlCheckStatus = huntStatus.ifBlank { wlStatus }
     val appStates by vm.appStates.collectAsState()
     val servers by vm.servers.collectAsState()
     val subs by vm.subscriptions.collectAsState()
@@ -107,10 +109,12 @@ fun HomeScreen(
             Text("АвтоЩит", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
         }
         Guardian(visual, settings.festiveHat, onToggleVpn)
-        Text(visual.title, fontSize = 25.sp, fontWeight = FontWeight.Bold,
+        val hasServers = servers.any { it.supported }
+        Text(visual.title(hasServers), fontSize = 25.sp, fontWeight = FontWeight.Bold,
             color = if (phase == VpnState.ERROR) Rose else TextPrimary)
         Text(when {
             phase == VpnState.ERROR -> "Проверьте журнал и нажмите на круг для повтора"
+            running && !hasServers -> "Сайты идут напрямую, YouTube приложение пробует ускорить само. Для заблокированных сайтов добавьте подписку."
             running -> "$netLabel  ·  " + if (wl) "Белый список" else "Обычная сеть"
             else -> "Нажмите на круг, чтобы подключиться"
         }, color = TextSecondary, fontSize = 14.sp, textAlign = TextAlign.Center)
@@ -131,7 +135,7 @@ fun HomeScreen(
                     Text(if (subs.isEmpty()) "Добавить подписку  →" else "Проверить подписки  →",
                         color = Indigo, fontWeight = FontWeight.SemiBold)
                     Text(if (subs.isEmpty()) "Для маршрутов через VPN нужна ссылка или список серверов."
-                        else "Пока нет поддерживаемых серверов. Проверьте статус импорта.",
+                        else subs.firstOrNull { it.lastError.isNotBlank() }?.lastError ?: "Серверы загружаются…",
                         color = TextPrimary, fontSize = 13.sp)
                 }
             }

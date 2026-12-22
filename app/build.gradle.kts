@@ -13,8 +13,8 @@ android {
         manifestPlaceholders["appLabel"] = "@string/app_name"
         minSdk = 29
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.1.2-alpha"
+        versionCode = 4
+        versionName = "0.1.3-alpha"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -29,7 +29,13 @@ android {
             }
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            // Personal build: installs next to the original, not debuggable so that Android can compile it.
+            if (providers.gradleProperty("personalApp").isPresent) {
+                applicationIdSuffix = ".plus"
+                manifestPlaceholders["appLabel"] = "АвтоЩит"
+                signingConfig = signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

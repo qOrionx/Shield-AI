@@ -32,6 +32,8 @@ class AvtoShieldApp : Application() {
             backend = goCore,
             deviceIdProvider = { deviceId }
         )
+        ru.avtoshield.vpn.widget.WidgetUpdater.watch(this, kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default))
     }
 
     /**

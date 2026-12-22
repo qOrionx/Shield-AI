@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import ru.avtoshield.vpn.AvtoShieldApp
 import ru.avtoshield.vpn.model.AppRule
 import ru.avtoshield.vpn.model.AppSettings
@@ -30,6 +31,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val scanning = brain.scanning
     val scanProgress = brain.scanProgress
     val wlCheckStatus = brain.wlCheckStatus
+    val huntStatus = brain.huntStatus
     val appStates = brain.appStates
     val servers = brain.servers
     val refreshing = brain.refreshing
@@ -122,6 +124,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetAppScores(pkg: String) = viewModelScope.launch(changes) { brain.resetAppScores(pkg) }
 
+    /** Text shared by another application or taken from the clipboard. Nothing is added without a confirmation. */
+    val offered = MutableStateFlow<ru.avtoshield.vpn.subscription.SharedText?>(null)
+    fun offer(text: String) { offered.value = ru.avtoshield.vpn.subscription.SharedText.find(text.take(2_000_000)) }
+
+    suspend fun acceptOffer(found: ru.avtoshield.vpn.subscription.SharedText, name: String): String = withContext(Dispatchers.IO) {
+        if (found.serverCount > 0) {
+            if (brain.importRawContent(name.ifBlank { "Мои серверы" }, found.servers)) "" else "Эти серверы не удалось прочитать"
+        } else if (found.subscriptions.count { brain.addSubscription(name, it, true) } > 0) "" else "Эта подписка уже добавлена"
+    }
+
     suspend fun saveSubscription(name: String, input: String, fromText: Boolean, sendHwid: Boolean) =
         withContext(Dispatchers.IO) {
             if (fromText) brain.importRawContent(name, input)
@@ -139,6 +151,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshAllSubscriptions() = brain.refreshAllSubscriptions()
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) = viewModelScope.launch(changes) { brain.updateSettings(transform) }
+
+    /** The way traffic is taken cannot change on the fly: a running VPN is started again. */
+    fun setTransparentMode(on: Boolean) = viewModelScope.launch(changes) {
+        brain.updateSettings { it.copy(transparentMode = on) }
+        if (settings.value.transparentMode != on || !vpnRunning.value) return@launch
+        stopVpn()
+        withTimeoutOrNull(10_000) { vpnRunning.first { !it } }
+        if (AvtoShieldVpnService.consent(app) == null) startVpn()
+    }
 
     fun clearLogs() = brain.clearLogs()
 
