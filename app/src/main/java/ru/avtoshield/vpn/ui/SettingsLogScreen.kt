@@ -258,6 +258,7 @@ fun SettingsLogScreen(vm: MainViewModel) {
                     }
                 }
                 item { SharingCard(vm) }
+                item { ModemCard(vm) }
                 item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = SurfaceDark),

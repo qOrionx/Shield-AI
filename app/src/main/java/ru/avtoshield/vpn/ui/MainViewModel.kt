@@ -45,6 +45,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val measurements = MutableStateFlow<Map<String, Long>>(emptyMap())
     private val changes = Dispatchers.IO.limitedParallelism(1)
     val sharing = app.sharing.info
+    val modem = app.modem.state
+
+    fun refreshModem() = viewModelScope.launch(Dispatchers.IO) {
+        if (rootAvailable.value) { app.modem.refresh(); ru.avtoshield.vpn.vpn.ModemTileService.offer(app, app.modem.state.value.available) }
+    }
+
+    // Not in viewModelScope: the search must finish even if the screen is closed.
+    fun tuneModem(search: Boolean) = kotlin.concurrent.thread(name = "modem") { if (search) app.modem.search() else app.modem.allBands() }
 
     fun toggleShare(enabled: Boolean) = viewModelScope.launch(changes) {
         if (enabled && vpnRunning.value) app.sharing.start(brain) else app.sharing.stop()

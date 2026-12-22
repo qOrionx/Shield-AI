@@ -15,6 +15,8 @@ class AvtoShieldApp : Application() {
     lateinit var goCore: GoCoreNative
         private set
 
+    val modem by lazy { ru.avtoshield.vpn.engine.ModemTuner() }
+
     val sharing by lazy { ru.avtoshield.vpn.vpn.Sharing(this, goCore) }
 
     lateinit var brain: BrainController
