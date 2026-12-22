@@ -30,9 +30,12 @@ import ru.avtoshield.vpn.model.ProbeRequest
 import ru.avtoshield.vpn.model.RouteDecision
 import ru.avtoshield.vpn.model.RouteKind
 import ru.avtoshield.vpn.model.ServerEntry
+import ru.avtoshield.vpn.model.ServerTag
 import ru.avtoshield.vpn.model.SubscriptionConfig
 import ru.avtoshield.vpn.model.TelemetryEvent
 import ru.avtoshield.vpn.subscription.SubscriptionCatalog
+import ru.avtoshield.vpn.subscription.isNotice
+import ru.avtoshield.vpn.subscription.successors
 import ru.avtoshield.vpn.subscription.isSubscriptionUrl
 import ru.avtoshield.vpn.subscription.SubscriptionFetcher
 import ru.avtoshield.vpn.subscription.SubscriptionParser
@@ -55,11 +58,12 @@ class BrainController(
     private val deviceIdProvider: () -> String = { "android-default" }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val probeDispatcher = Dispatchers.IO.limitedParallelism(3)
+    private val probeDispatcher = Dispatchers.IO.limitedParallelism(8)
     private val opMutex = Mutex()
 
     private val loaded = store.load()
-    val scoreMatrix = ScoreMatrix(loaded.scores)
+    val health = ServerHealth()
+    val scoreMatrix = ScoreMatrix(loaded.scores, health)
     val dpiStrategies = DpiStrategyManager(loaded.dpiStrategies)
     val whitelistDetector = WhitelistDetector()
     val telemetryEvaluator = TelemetryEvaluator(scoreMatrix)
@@ -71,7 +75,8 @@ class BrainController(
     private val _subscriptions = MutableStateFlow(loaded.subscriptions)
     val subscriptions: StateFlow<List<SubscriptionConfig>> = _subscriptions.asStateFlow()
 
-    private val catalog = SubscriptionCatalog(loaded.servers)
+    // Tags are derived from labels, so recompute them: saved ones may come from older rules.
+    private val catalog = SubscriptionCatalog(loaded.servers.map { it.copy(tags = SubscriptionParser.detectTags(it.label)) })
     private val _refreshing = MutableStateFlow(emptySet<String>())
     val refreshing = _refreshing.asStateFlow()
     private val _servers = MutableStateFlow(catalog.routes)
@@ -85,6 +90,7 @@ class BrainController(
 
     val connection = ConnectionState()
     val vpnRunning = connection.running
+    val hasServers get() = _servers.value.any { it.supported }
     val storageUnavailable get() = store.unavailable
     val storageIssue = MutableStateFlow(if (store.unavailable) "Не удалось открыть хранилище. Данные не перезаписаны." else if (store.recovered) "Восстановлена резервная копия" else "")
 
@@ -109,6 +115,14 @@ class BrainController(
     private val _wlCheckStatus = MutableStateFlow("")
     val wlCheckStatus: StateFlow<String> = _wlCheckStatus.asStateFlow()
 
+    private val _huntStatus = MutableStateFlow("")
+    val huntStatus: StateFlow<String> = _huntStatus.asStateFlow()
+
+    /** The server that carries everything without a rule of its own; null when there is none. */
+    private val _activeServer = MutableStateFlow<ServerEntry?>(null)
+    val activeServer: StateFlow<ServerEntry?> = _activeServer.asStateFlow()
+    fun latencyOf(server: ServerEntry): Long = health.latency(server.key) ?: server.globalLatencyMs
+
     private val _lastActivePkg = MutableStateFlow("")
     val lastActivePkg: StateFlow<String> = _lastActivePkg.asStateFlow()
 
@@ -132,6 +146,22 @@ class BrainController(
     @Volatile
     private var pendingNetworkCheckJob: Job? = null
 
+    private val hunter = ServerHunter(health, openPorts = { backend.openPorts(it) }) { probeServer(it.key) }
+    private val hunting = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val checkingDefault = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val vpnFailures = HashMap<String, java.util.ArrayDeque<Long>>()
+    private var lastDefaultProbeMs = 0L
+    private val droppedKeys = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    @Volatile private var nextHuntMs = 0L
+    /** Name of the operator of the SIM used for data, "" on Wi-Fi: providers put it into server names. */
+    @Volatile private var operatorName = ""
+    private val lastGood = java.util.concurrent.ConcurrentHashMap(loaded.lastGood)
+    /** Subscription id -> when and how many times in a row it was refreshed because its servers went silent. */
+    private val earlyRefresh = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Int>>()
+    /** Current server: kept while it works, so that connections do not jump between servers of similar speed. */
+    @Volatile private var preferred = ""
+    @Volatile private var persistJob: Job? = null
+
     @Volatile
     private var defaultVpnKey: String = ""
 
@@ -140,7 +170,7 @@ class BrainController(
     @Volatile private var networkDns: String? = null
 
     init {
-        if (loaded.settings.rootNfqwsEnabled) scope.launch {
+        if (loaded.settings.run { rootNfqwsEnabled || transparentMode }) scope.launch {
             _rootAvailable.value = rootNfqws.isRootAvailable()
             if (_rootAvailable.value) {
                 log("INFO", "Обнаружен root (su): доступен опциональный режим ядра nfqws")
@@ -180,6 +210,8 @@ class BrainController(
         if (!running) {
             pendingNetworkCheckJob?.cancel()
             loadedServerCache.clear()
+            health.reset()
+            nextHuntMs = 0L
             _networkId.value = "default"
             networkDns = null
             if (rootNfqws.isRunning) {
@@ -192,7 +224,8 @@ class BrainController(
         }
     }
 
-    fun onNetworkChanged(newNetId: String, label: String, localDns: String?, hasIpv6: Boolean = false) {
+    fun onNetworkChanged(newNetId: String, label: String, localDns: String?, hasIpv6: Boolean = false, operator: String = "") {
+        operatorName = operator
         if (newNetId == "net:unknown") {
             pendingNetworkCheckJob?.cancel()
             _networkId.value = newNetId
@@ -211,6 +244,8 @@ class BrainController(
             // Keep whitelistDetector aligned with current _networkMode so the immediate probe below
             // always triggers applyNetworkMode() on a real mode change (never sticks in old WHITELIST).
             whitelistDetector.resetOnNetworkChange(_networkMode.value)
+            health.reset()
+            nextHuntMs = 0L
             // Preserve persisted DPI cooldowns across cold-start ("default" -> actual network);
             // only clear them when genuinely switching from one real network to another.
             if (prevNetId != "default") {
@@ -221,12 +256,14 @@ class BrainController(
             log("INFO", "Смена сети: $label ($newNetId$dnsInfo, IPv6=${if (hasIpv6) "да" else "нет"})")
             // Push updated LocalDNS/NetworkID/HasIPv6 into gVisor immediately before WL HTTP probes run.
             syncTunConfig()
-            // Debounce WL probe by 4s on real network switches so Wi-Fi <-> LTE handoff, routes,
+            // Streams shared by connections (XHTTP, gRPC) are tied to the old network: start with fresh ones.
+            if (prevNetId != "default") loadedServerCache.toList().forEach(::unloadServer)
+            // Debounce WL probe by 1.5s on real network switches so Wi-Fi <-> LTE handoff, routes,
             // and DNS finish settling before RU/global probes run.
             pendingNetworkCheckJob?.cancel()
-            val delayMs = if (prevNetId == "default") 0L else 4_000L
+            val delayMs = if (prevNetId == "default") 0L else 1_500L
             _wlCheckStatus.value = if (delayMs > 0L) {
-                "Смена сети, проверю через ${delayMs / 1000} с..."
+                "Смена сети, проверяю..."
             } else {
                 "Определяю режим сети..."
             }
@@ -234,6 +271,7 @@ class BrainController(
                 if (delayMs > 0L) delay(delayMs)
                 detectWhitelistMode(immediate = true)
                 syncTunConfig()
+                checkDefaultServer()
             }
         } else if (v6Changed || dnsChanged) {
             syncTunConfig()
@@ -293,11 +331,16 @@ class BrainController(
         return dec
     }
 
+    private fun staysDirect(pkg: String, domain: String): Boolean =
+        (_rules.value[pkg]?.mode ?: AppRuleMode.AUTO) == AppRuleMode.AUTO &&
+            (SeedRules.classifyPackage(pkg) == SeedRules.AppProfile.RU_DIRECT || SeedRules.isRussianDomain(domain))
+
     fun onTelemetryBatch(events: List<TelemetryEvent>) {
         val now = System.currentTimeMillis()
         val mode = _networkMode.value
         val stale = mutableSetOf<Int>()
         for ((index, ev) in events.withIndex()) {
+            noteVpnOutcome(ev, now)
             val pkg = ev.pkg
             val hasPkg = pkg.isNotBlank() && pkg != "unknown"
             val prev = if (hasPkg) appStates.value[pkg] else null
@@ -320,6 +363,9 @@ class BrainController(
                 stale += index
                 continue
             }
+            // Russian applications and sites stay direct: the core itself repeats an unanswered request through a
+            // server, site by site. One dead address must not move the whole application to a server.
+            if (ev.outcome != "ok" && ev.outcome != "tls_ok" && staysDirect(pkg, ev.domain)) continue
             val action = telemetryEvaluator.onEvent(ev, now)
             if (action.shouldFailover) {
                 val ruleMode = _rules.value[pkg]?.mode
@@ -424,7 +470,7 @@ class BrainController(
         lastActiveProbeMs[pkg] = now
         scope.launch {
             probeAndOptimizeApp(pkg, skipDirectAndDpi = skipDirectAndDpi)
-            persist()
+            persistSoon()
         }
     }
 
@@ -510,10 +556,195 @@ class BrainController(
         if (prev != mode) {
             log("WL", "Режим сети: $prev → $mode ($reason)")
         }
+        if (prev != mode) {
+            health.reset()
+            nextHuntMs = 0L
+        }
         syncRootNfqwsForMode(mode)
         refreshDefaultVpnKey()
         recomputeAppStates()
         syncTunConfig()
+        if (prev != mode && mode == NetworkMode.WHITELIST) scope.launch { huntServers("включились белые списки") }
+    }
+
+    /** Real request through one server. Returns latency, or null when it does not work. */
+    private fun probeServer(key: String, timeoutMs: Int = 4500): Long? {
+        if (!ensureServerLoaded(key)) return null
+        val res = backend.probeUrl(
+            ProbeRequest(RouteKind.VPN, serverKey = key, url = HEALTH_URL, timeoutMs = timeoutMs)
+        )
+        if (res.ok) return res.latencyMs.coerceAtLeast(1)
+        // Hundreds of candidates are tried: do not keep dead ones loaded in the core.
+        if (key != defaultVpnKey && !health.isLive(key)) unloadServer(key)
+        return null
+    }
+
+    @Synchronized
+    private fun unloadServer(key: String) {
+        if (loadedServerCache.remove(key) && backend.isAvailable) backend.removeServer(key)
+    }
+
+    /** Looks for live servers for the current network; apps and DNS switch as soon as the first one is found. */
+    private suspend fun huntServers(reason: String) {
+        val now = System.currentTimeMillis()
+        if (!vpnRunning.value || now < nextHuntMs || !hunting.compareAndSet(false, true)) return
+        val netId = _networkId.value
+        val mode = _networkMode.value
+        try {
+            if (netId == "net:unknown" || _servers.value.isEmpty()) return
+            _huntStatus.value = "Ищу рабочий сервер..."
+            log("WL", "Поиск рабочего сервера: $reason")
+            val found = hunter.hunt(
+                _servers.value, whitelist = mode == NetworkMode.WHITELIST,
+                operator = operatorName, expired = refreshExpired(), first = lastGood[goodId()].orEmpty(),
+                stillValid = { vpnRunning.value && netId == _networkId.value && mode == _networkMode.value },
+                onFirst = { useLiveServers() }
+            )
+            if (netId != _networkId.value || mode != _networkMode.value) return
+            // A bridge must be at hand before it is needed.
+            val all = _servers.value
+            if (all.any { ServerTag.BRIDGE in it.tags } && health.live(all).none { ServerTag.BRIDGE in it.tags }) {
+                if (found > 0) useLiveServers()
+                hunter.hunt(all.filter { ServerTag.BRIDGE in it.tags }, whitelist = mode == NetworkMode.WHITELIST, enough = 2,
+                    operator = operatorName, expired = scoreMatrix.expired,
+                    stillValid = { vpnRunning.value && netId == _networkId.value && mode == _networkMode.value },
+                    onFirst = { if (found == 0) useLiveServers() })
+            }
+            if (netId != _networkId.value || mode != _networkMode.value) return
+            useLiveServers()
+            health.live(all).take(8).map { it.key }.takeIf { it.isNotEmpty() }?.let { lastGood[goodId()] = it; persistSoon() }
+            val took = (System.currentTimeMillis() - now) / 1000
+            log(if (found > 0) "SWITCH" else "WARN", "Рабочих серверов: $found, поиск занял $took с")
+            // Nothing works: retry soon, but do not hammer the network and battery.
+            nextHuntMs = System.currentTimeMillis() + if (found > 0) 20_000L else 60_000L
+            refreshSilentSubscriptions()
+        } finally {
+            _huntStatus.value = ""
+            hunting.set(false)
+            // The network changed under us, results were dropped: start over for the new one.
+            if (vpnRunning.value && (netId != _networkId.value || mode != _networkMode.value)) {
+                scope.launch { huntServers("сеть изменилась") }
+            }
+        }
+    }
+
+    private fun goodId() = "${_networkId.value.substringBefore(':')}|$operatorName|${_networkMode.value}"
+
+    private fun refreshExpired(): Set<String> =
+        _subscriptions.value.filter { it.ended() || !it.enabled }.mapTo(HashSet()) { it.id }.also { scoreMatrix.expired = it }
+
+    private fun useLiveServers() {
+        failedProbeBackoffUntilMs.clear()
+        refreshDefaultVpnKey()
+        recomputeAppStates()
+        syncTunConfig()
+    }
+
+    /** Failures seen by real traffic of any app. They cost nothing and work with the screen off too. */
+    private fun noteVpnOutcome(ev: TelemetryEvent, now: Long) {
+        if (!ev.route.startsWith("VPN:")) return
+        val key = ev.route.removePrefix("VPN:")
+        val trigger = synchronized(vpnFailures) {
+            when {
+                ev.outcome == "ok" && ev.rxBytes > 0 -> { vpnFailures.remove(key); false }
+                // Open connections got no answer for seconds: check the server at once.
+                ev.outcome == "stall" -> true
+                ev.proto == "udp" || ev.outcome == "ok" -> false
+                else -> {
+                    val times = vpnFailures.getOrPut(key) { java.util.ArrayDeque() }
+                    times.addLast(now)
+                    while (times.isNotEmpty() && now - times.first() > 15_000L) times.removeFirst()
+                    (times.size >= 2).also { if (it) vpnFailures.remove(key) }
+                }
+            }
+        }
+        if (!trigger) return
+        if (key == defaultVpnKey) scope.launch { checkDefaultServer(suspicious = true) }
+        else if (health.isLive(key)) scope.launch {
+            if (probeServer(key) == null) { markDead(key); useLiveServers() }
+        }
+    }
+
+    private fun markDead(key: String) {
+        health.fail(key)
+        droppedKeys.add(key) // the core closes its connections, applications reconnect through a live server
+    }
+
+    /**
+     * DNS goes through the default server, so a dead one means no internet at all. Real traffic proves that it
+     * works for free; a separate check is made only when there was no traffic or something went wrong.
+     */
+    suspend fun checkDefaultServer(suspicious: Boolean = false) {
+        if (!vpnRunning.value || hunting.get() || _networkId.value == "net:unknown") return
+        if (!checkingDefault.compareAndSet(false, true)) return
+        var reason: String? = null
+        try {
+            val key = defaultVpnKey
+            val now = System.currentTimeMillis()
+            val traffic = if (key.isBlank()) null else backend.lastAnswerMs(key)
+            if (!suspicious && health.isLive(key) && health.standby(_servers.value, key).isNotEmpty() &&
+                (traffic != null && traffic < IDLE_CHECK_MS || now - lastDefaultProbeMs < IDLE_CHECK_MS)
+            ) {
+                refreshStandby(key)
+                return
+            }
+            lastDefaultProbeMs = now
+            val wait = if (suspicious) 2500 else 4500
+            // Open connections already hang on a suspicious server: a spare that answers at the same moment proves
+            // that the network is fine, and no second attempt is needed.
+            val first = health.standby(_servers.value, key).firstOrNull()?.takeIf { suspicious && key.isNotBlank() }
+            var spareAlive = false
+            val ms = when {
+                key.isBlank() -> null
+                first == null -> probeServer(key, wait) ?: probeServer(key, wait)
+                else -> coroutineScope {
+                    val other = async(Dispatchers.IO) { probeServer(first.key, wait) }
+                    probeServer(key, wait) ?: run {
+                        spareAlive = other.await()?.also { health.ok(first.key, it) } != null
+                        if (spareAlive) null else probeServer(key, wait)
+                    }
+                }
+            }
+            if (ms != null) {
+                health.ok(key, ms)
+            } else {
+                if (key.isNotBlank()) markDead(key)
+                // Check a spare before switching to it, so that one dead server is not replaced with another.
+                val spare = health.standby(_servers.value, key, count = 4)
+                for (s in spare) {
+                    val lat = health.latency(s.key)?.takeIf { spareAlive && s.key == first?.key } ?: probeServer(s.key)
+                    if (lat == null) { markDead(s.key); continue }
+                    health.ok(s.key, lat)
+                    val kind = if (ServerTag.BRIDGE in s.tags) "мост" else "запасной сервер"
+                    log("SWITCH", "Сервер перестал отвечать, включён $kind ($lat мс)")
+                    preferred = s.key
+                    break
+                }
+                useLiveServers()
+            }
+            if (health.standby(_servers.value, defaultVpnKey).isEmpty() || !health.isLive(defaultVpnKey)) {
+                reason = if (ms == null) "сервер не отвечает" else "нет запасного"
+            }
+        } finally {
+            checkingDefault.set(false)
+        }
+        if (reason != null) huntServers(reason)
+    }
+
+    /** Re-checks at most one spare per call, and only when its last check is getting old. */
+    private fun refreshStandby(current: String) {
+        val old = health.standby(_servers.value, current).firstOrNull { health.age(it.key) > STANDBY_CHECK_MS } ?: return
+        val lat = probeServer(old.key)
+        if (lat != null) health.ok(old.key, lat) else { markDead(old.key); useLiveServers() }
+    }
+
+    /** Coalesces frequent saves: the state is large and is encrypted in full every time. */
+    private fun persistSoon() {
+        if (persistJob?.isActive == true) return
+        persistJob = scope.launch {
+            delay(15_000L)
+            persist()
+        }
     }
 
     private fun syncRootNfqwsForMode(mode: NetworkMode) {
@@ -563,7 +794,10 @@ class BrainController(
         val preferGeminiTag = pkg.lowercase().contains("bard") || pkg.lowercase().contains("gemini")
 
         // Step 1: Test DIRECT (skip when escalating straight to VPN, benched, or for geo-sensitive apps)
-        if ((!skipDirectAndDpi || rule?.mode == AppRuleMode.FORCE_DIRECT) && !directBenched && (rule?.mode == AppRuleMode.FORCE_DIRECT ||
+        // With whitelists on, a foreign app cannot work directly: do not waste seconds on a certain timeout.
+        val directHopeless = mode == NetworkMode.WHITELIST && profile != SeedRules.AppProfile.RU_DIRECT &&
+            rule?.mode != AppRuleMode.FORCE_DIRECT
+        if (!directHopeless && (!skipDirectAndDpi || rule?.mode == AppRuleMode.FORCE_DIRECT) && !directBenched && (rule?.mode == AppRuleMode.FORCE_DIRECT ||
             (rule?.mode != AppRuleMode.FORCE_VPN_AUTO && rule?.mode != AppRuleMode.PIN_SERVER && !isGeoSensitive))
         ) {
             val directRes = backend.probeUrl(
@@ -576,7 +810,7 @@ class BrainController(
                 return
             } else if (directRes.regionBlocked) {
                 scoreMatrix.penalize(pkg, ScoreMatrix.ROUTE_DIRECT, "region-blocked", 0.40)
-            } else {
+            } else if (!staysDirect(pkg, "")) {
                 scoreMatrix.penalize(pkg, ScoreMatrix.ROUTE_DIRECT, directRes.error.ifBlank { "HTTP ${directRes.statusCode}" }, 0.22)
             }
         }
@@ -706,10 +940,11 @@ class BrainController(
                 scoreMatrix.penalize(pkg, candidate.key, errReason, amount = if (vpnRes.regionBlocked) 0.40 else 0.22)
             }
         }
-        failedProbeBackoffUntilMs[pkg] = System.currentTimeMillis() + 15 * 60_000L
+        val pauseMs = if (mode == NetworkMode.WHITELIST) 60_000L else 15 * 60_000L
+        failedProbeBackoffUntilMs[pkg] = System.currentTimeMillis() + pauseMs
         val fallback = routePlanner.decide(pkg, "", "", 443, "tcp", mode, netId, rule, srvs)
         updateAppRuntime(pkg, fallback.kind, fallback.serverKey.ifBlank { null }, null, false, "Рабочий маршрут не найден")
-        log("WARN", "$label: ни один маршрут не прошёл проверку (пауза 15 мин)", pkg)
+        log("WARN", "$label: ни один маршрут не прошёл проверку (пауза ${pauseMs / 60_000} мин)", pkg)
     }
 
     /** Manual "Проверить все приложения" action requested by the user. */
@@ -775,11 +1010,14 @@ class BrainController(
     @Synchronized
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val requested = transform(_settings.value)
-        if (requested.rootNfqwsEnabled && !_rootAvailable.value) {
+        if ((requested.rootNfqwsEnabled || requested.transparentMode) && !_rootAvailable.value) {
             _rootAvailable.value = rootNfqws.isRootAvailable()
             if (!_rootAvailable.value) log("WARN", "Root недоступен")
         }
-        _settings.value = requested.copy(rootNfqwsEnabled = requested.rootNfqwsEnabled && _rootAvailable.value)
+        _settings.value = requested.copy(
+            rootNfqwsEnabled = requested.rootNfqwsEnabled && _rootAvailable.value,
+            transparentMode = requested.transparentMode && _rootAvailable.value
+        )
         syncRootNfqwsForMode(_networkMode.value)
         syncTunConfig()
         persist()
@@ -789,7 +1027,8 @@ class BrainController(
     fun addSubscription(name: String, url: String, sendHwid: Boolean): Boolean {
         val cleanUrl = url.trim()
         if (!isSubscriptionUrl(cleanUrl) || _subscriptions.value.any { it.url == cleanUrl }) return false
-        val id = UUID.randomUUID().toString().take(8)
+        // The provider counts devices by an ID made of this one: the same link added again must stay the same device.
+        val id = SubscriptionFetcher.subscriptionId(cleanUrl)
         val sub = SubscriptionConfig(id = id, name = name.ifBlank { "Подписка" }, url = cleanUrl, sendHwid = sendHwid)
         _subscriptions.value = _subscriptions.value + sub
         persist()
@@ -840,7 +1079,7 @@ class BrainController(
             current
         }
         try {
-            val result = updater.fetch(sub, defaultVpnKey)
+            val result = updater.fetch(sub, defaultVpnKey, vpnFirst = _networkMode.value == NetworkMode.WHITELIST)
             return applyRefresh(sub, result)
         } finally {
             synchronized(this) { _refreshing.value -= id }
@@ -853,20 +1092,40 @@ class BrainController(
         if (sub !in _subscriptions.value) return false
         val id = sub.id
         val now = System.currentTimeMillis()
+        val servers = result.servers.filterNot { isNotice(it) }
+        if (result.ok && servers.isEmpty()) {
+            // Only a notice instead of servers. lastUpdatedMs stays, so renewal is looked for every half an hour.
+            val notice = result.servers.firstOrNull()?.label.orEmpty().take(120).ifBlank { "Провайдер не прислал серверов" }
+            _subscriptions.value = _subscriptions.value.map {
+                if (it.id == id) it.copy(
+                    lastError = notice,
+                    expireEpochSec = if (result.expireEpochSec > 0) result.expireEpochSec else it.expireEpochSec
+                ) else it
+            }
+            refreshExpired()
+            log("WARN", "Подписка не действует: $notice")
+            persist()
+            return false
+        }
         if (result.ok) {
-            mergeServersForSub(id, result.servers)
+            mergeServersForSub(id, servers)
             _subscriptions.value = _subscriptions.value.map {
                 if (it.id == id) it.copy(
                     lastUpdatedMs = now,
                     lastError = "",
-                    serverCount = result.servers.size,
+                    serverCount = servers.size,
                     uploadBytes = result.uploadBytes,
                     downloadBytes = result.downloadBytes,
                     totalBytes = result.totalBytes,
                     expireEpochSec = result.expireEpochSec
                 ) else it
             }
-            log("INFO", "Подписка обновлена: ${result.servers.size} серверов")
+            log("INFO", "Подписка обновлена: ${servers.size} серверов")
+            val wasEnded = sub.ended(); refreshExpired()
+            if (wasEnded || health.standby(_servers.value, defaultVpnKey).isEmpty()) {
+                nextHuntMs = 0L
+                scope.launch { huntServers("обновилась подписка") }
+            }
             persist()
             return true
         } else {
@@ -879,6 +1138,17 @@ class BrainController(
         }
     }
 
+    private var emptyRetryAt = 0L
+
+    /** A subscription added where the provider's site did not open gets its servers as soon as it does. */
+    fun retryEmptySubscriptions() {
+        val now = System.currentTimeMillis()
+        val empty = _subscriptions.value.filter { it.enabled && it.url.isNotBlank() && it.serverCount == 0 && it.lastError.isNotBlank() }
+        if (empty.isEmpty() || now < emptyRetryAt) return
+        emptyRetryAt = now + 30_000L
+        scope.launch { empty.forEach { refreshSubscription(it.id) } }
+    }
+
     fun refreshAllSubscriptions() {
         scope.launch {
             _subscriptions.value.filter { it.enabled && it.url.isNotBlank() }.forEach { refreshSubscription(it.id) }
@@ -887,19 +1157,55 @@ class BrainController(
 
     private fun mergeServersForSub(subId: String, newList: List<ServerEntry>) {
         val previous = _servers.value
+        val moved = successors(catalog.entries.filter { it.subscriptionId == subId }, newList)
         catalog.replace(subId, newList)
         val merged = catalog.routes
         _servers.value = merged
         val keys = merged.mapTo(mutableSetOf()) { it.key }
-        for (server in previous) {
-            if (server.key in keys) continue
-            loadedServerCache.remove(server.key)
-            if (backend.isAvailable) backend.removeServer(server.key)
+        val gone = previous.filter { it.key !in keys }.map { it.key }
+        // The server the user pinned an application to has got new settings: follow it.
+        if (moved.isNotEmpty()) {
+            _rules.value = _rules.value.mapValues { (_, rule) ->
+                val next = moved[rule.pinnedServerKey]
+                if (next != null && rule.pinnedServerKey !in keys) rule.copy(pinnedServerKey = next) else rule
+            }
+            for ((id, good) in lastGood) lastGood[id] = good.map { if (it in keys) it else moved[it] ?: it }
         }
         scoreMatrix.pruneRemovedServers(keys)
         refreshDefaultVpnKey()
         syncTunConfig()
         recomputeAppStates()
+        // Connections opened through the old settings may still be alive: let them finish.
+        if (gone.isNotEmpty()) scope.launch {
+            delay(60_000)
+            val current = _servers.value.mapTo(HashSet()) { it.key }
+            for (key in gone) {
+                if (key in current) continue
+                loadedServerCache.remove(key)
+                if (backend.isAvailable) backend.removeServer(key)
+            }
+        }
+    }
+
+    /**
+     * A provider that replaces its servers leaves the old ones silent. When nothing of a subscription answers any more,
+     * ask for its current list at once instead of waiting for the usual hour; again only after 20 min, 40 min, ... 3 h.
+     */
+    private fun refreshSilentSubscriptions() {
+        val now = System.currentTimeMillis()
+        for (sub in _subscriptions.value) {
+            if (!sub.enabled || sub.url.isBlank() || sub.ended(now)) continue
+            val own = catalog.entries.filter { it.subscriptionId == sub.id && it.supported }
+            if (own.isEmpty()) continue
+            if (own.any { health.isLive(it.key, now) }) { earlyRefresh.remove(sub.id); continue }
+            if (own.count { health.isDead(it.key, now) } < minOf(own.size, 10)) continue
+            val (last, times) = earlyRefresh[sub.id] ?: (0L to 0)
+            if (now - last < minOf(20L * 60_000 shl minOf(times, 5), 3 * 3600_000L)) continue
+            if (now - sub.lastUpdatedMs < 10 * 60_000L) continue
+            earlyRefresh[sub.id] = now to times + 1
+            log("INFO", "Серверы подписки молчат, проверяю, не заменил ли их провайдер")
+            scope.launch { refreshSubscription(sub.id) }
+        }
     }
 
     private fun recomputeAppStates() {
@@ -942,7 +1248,13 @@ class BrainController(
     private fun refreshDefaultVpnKey() {
         val srvs = _servers.value
         val wl = _networkMode.value == NetworkMode.WHITELIST
-        val best = if (wl) {
+        val live = health.live(srvs)
+        val current = live.firstOrNull { it.key == preferred }
+        val fastest = live.firstOrNull()
+        val keep = current != null && fastest != null &&
+            (ServerHealth.isDomesticExit(fastest) || !ServerHealth.isDomesticExit(current)) &&
+            (health.latency(current.key) ?: 0) < 2 * (health.latency(fastest.key) ?: 0) + 300
+        val best = (if (keep) current else fastest) ?: if (wl) {
             scoreMatrix.bestWhitelistVerifiedServer(srvs)
                 ?: scoreMatrix.bestServer(
                     pkg = "com.google.android.apps.bard",
@@ -957,22 +1269,34 @@ class BrainController(
             )
         }
         defaultVpnKey = best?.key.orEmpty()
+        _activeServer.value = best
+        preferred = defaultVpnKey
     }
 
     private fun syncTunConfig() {
         if (!backend.isAvailable || !vpnRunning.value) return
         val cfg = _settings.value
         if (defaultVpnKey.isNotBlank()) ensureServerLoaded(defaultVpnKey)
+        val spare = health.standby(_servers.value, defaultVpnKey).filter { ensureServerLoaded(it.key) }.map { it.key }
+        val dropped = generateSequence { droppedKeys.poll() }.toList()
         backend.updateTun(
+            standby = spare,
+            dropped = dropped,
             mode = _networkMode.value,
             networkId = _networkId.value,
             localDns = networkDns ?: cfg.localDns,
             remoteDns = cfg.remoteDns,
             defaultVpnKey = defaultVpnKey,
             splitDns = cfg.splitDnsEnabled,
-            hasIpv6 = hasGlobalIpv6
+            hasIpv6 = hasGlobalIpv6,
+            ownHosts = ownHosts()
         )
     }
+
+    /** Sites of subscriptions: they are looked up directly even when every server is silent. */
+    fun ownHosts(): List<String> = _subscriptions.value.mapNotNull { sub ->
+        runCatching { java.net.URI(sub.url).host?.lowercase() }.getOrNull()
+    }.distinct()
 
     fun saveDpiStrategy(networkId: String, domain: String, strategy: String, latencyMs: Long) {
         dpiStrategies.save(networkId, domain, strategy, latencyMs, ok = true)
@@ -1023,13 +1347,21 @@ class BrainController(
                 rules = _rules.value,
                 scores = scoreMatrix.snapshot(),
                 dpiStrategies = dpiStrategies.snapshot(),
-                settings = _settings.value
+                settings = _settings.value,
+                lastGood = lastGood.toMap()
             )
             )
         } catch (_: java.io.IOException) {
             storageIssue.value = "Не удалось сохранить данные. Проверьте свободное место."
             log("ERROR", storageIssue.value)
         }
+    }
+
+    private companion object {
+        /** With traffic flowing or a recent check there is nothing to verify. */
+        const val IDLE_CHECK_MS = 60_000L
+        const val STANDBY_CHECK_MS = 8 * 60_000L
+        const val HEALTH_URL = "https://connectivitycheck.gstatic.com/generate_204"
     }
 
     private fun extractHost(url: String): String {

@@ -156,12 +156,25 @@ object SeedRules {
             p in ruPackages || p.startsWith("ru.gosuslugi") || p.startsWith("ru.sberbank") ||
                 p.startsWith("ru.gazprombank") || p.startsWith("ru.dublgis") ||
                 p.startsWith("ru.yandex.") || (p.startsWith("com.yandex.") && p != "com.yandex.browser") ||
-                p.startsWith("com.vk.") || p == "ru.oneme.app" -> AppProfile.RU_DIRECT
+                p.startsWith("com.vk.") || isRussianName(p) -> AppProfile.RU_DIRECT
             p in dpiPackages -> AppProfile.DPI_PREFERRED
             p in geoSensitivePackages || p.contains("gemini") || p.contains("bard") -> AppProfile.GEO_SENSITIVE
             else -> AppProfile.GENERAL
         }
     }
+
+    /** Names of Russian banks, shops, operators and state services: there are far more of them than any list holds. */
+    private val ruBrands = setOf(
+        "sberbank", "tinkoff", "tbank", "alfabank", "vtb", "raiffeisen", "gazprombank", "sovcombank", "otkritie",
+        "rosbank", "pochtabank", "psbank", "homecredit", "mtsbank", "ozon", "wildberries", "avito", "gosuslugi", "nalog",
+        "megafon", "rostelecom", "beeline", "tele2", "yota", "yandex", "kinopoisk", "rutube", "dublgis",
+        "magnit", "pyaterochka", "perekrestok", "samokat", "lenta", "mvideo", "dnsshop", "citilink", "sbermarket",
+        "rzd", "aeroflot", "russianpost", "mosmetro", "mirpay", "cian", "domclick", "drom", "autoru"
+    )
+
+    private fun isRussianName(p: String): Boolean =
+        !p.startsWith("ru.avtoshield") && p !in browserPackages &&
+            (p.startsWith("ru.") || p.endsWith(".ru") || p.split('.').any { it in ruBrands })
 
     fun isBrowserPackage(pkg: String): Boolean = pkg.lowercase() in browserPackages
 

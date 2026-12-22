@@ -10,7 +10,10 @@ import kotlin.math.min
  * Two-dimensional self-learning matrix: (packageName, routeId) -> ScoreRecord.
  * routeId is "DIRECT", "DPI_BYPASS", or server.key.
  */
-class ScoreMatrix(initial: Map<String, Map<String, ScoreRecord>> = emptyMap()) {
+class ScoreMatrix(
+    initial: Map<String, Map<String, ScoreRecord>> = emptyMap(),
+    val health: ServerHealth = ServerHealth()
+) {
 
     companion object {
         const val ROUTE_DIRECT = "DIRECT"
@@ -64,6 +67,7 @@ class ScoreMatrix(initial: Map<String, Map<String, ScoreRecord>> = emptyMap()) {
         cooldownMs: Long = 10 * 60_000L,
         nowMs: Long = System.currentTimeMillis()
     ): ScoreRecord {
+        changes.incrementAndGet()
         val row = matrix.getOrPut(pkg) { mutableMapOf() }
         val prev = row[routeId] ?: ScoreRecord()
         val next = prev.copy(
@@ -77,6 +81,14 @@ class ScoreMatrix(initial: Map<String, Map<String, ScoreRecord>> = emptyMap()) {
         row[routeId] = next
         return next
     }
+
+    /** Subscriptions that have ended: their servers are the last resort. */
+    @Volatile var expired: Set<String> = emptySet()
+
+    private val changes = java.util.concurrent.atomic.AtomicLong()
+
+    /** Grows whenever a server may have become better or worse, so that cached choices are dropped. */
+    val version: Long get() = changes.get() + health.version
 
     @Synchronized
     fun isBenched(pkg: String, routeId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
@@ -94,8 +106,11 @@ class ScoreMatrix(initial: Map<String, Map<String, ScoreRecord>> = emptyMap()) {
         preferGeminiTag: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
     ): ServerEntry? {
-        val supported = candidates.filter { it.supported && it.key !in excludeKeys }
-        if (supported.isEmpty()) return null
+        val usable = candidates.filter { it.supported && it.key !in excludeKeys }
+        if (usable.isEmpty()) return null
+        // Among hundreds of servers most may be unreachable: stay within those known to work right now.
+        val live = usable.filter { health.isLive(it.key, nowMs) }
+        val supported = live.ifEmpty { usable }
         val isGemini = preferGeminiTag || pkg.lowercase().contains("bard") || pkg.lowercase().contains("gemini")
         val isYoutube = pkg.lowercase().contains("youtube")
 
@@ -126,6 +141,11 @@ class ScoreMatrix(initial: Map<String, Map<String, ScoreRecord>> = emptyMap()) {
             if (lat > 0) {
                 r += max(0.0, (1500.0 - min(1500.0, lat.toDouble())) / 15000.0)
             }
+            // The user's main wish is a fast server: among live ones speed decides.
+            health.latency(s.key, nowMs)?.let { r += 0.40 + max(0.0, 0.60 - it / 2500.0) }
+            if (health.isDead(s.key, nowMs)) r -= 0.80
+            if (s.subscriptionId in expired) r -= 1.0
+            if (ServerHealth.isDomesticExit(s)) r -= 0.25
             // Slight penalty for benched servers when ignoreCooldown is used as fallback.
             if (rec.badUntilMs > nowMs) {
                 r -= 0.40
@@ -169,6 +189,7 @@ class ScoreMatrix(initial: Map<String, Map<String, ScoreRecord>> = emptyMap()) {
 
     @Synchronized
     fun resetApp(pkg: String) {
+        changes.incrementAndGet()
         matrix.remove(pkg)
     }
 

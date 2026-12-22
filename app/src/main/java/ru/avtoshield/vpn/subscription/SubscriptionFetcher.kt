@@ -3,6 +3,7 @@ package ru.avtoshield.vpn.subscription
 import android.os.Build
 import ru.avtoshield.vpn.model.ServerEntry
 import ru.avtoshield.vpn.model.SubscriptionConfig
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
@@ -32,6 +33,25 @@ object SubscriptionFetcher {
         return digest.joinToString("") { "%02x".format(it) }.take(32)
     }
 
+    fun subscriptionId(url: String): String = MessageDigest.getInstance("SHA-256")
+        .digest(url.trim().toByteArray(StandardCharsets.UTF_8)).joinToString("") { "%02x".format(it) }.take(8)
+
+    /** Says why there are no servers in words that tell what to do. The provider's own notice is the most exact. */
+    internal fun explain(code: Int, parsed: SubscriptionParser.ParseOutcome?, limitReached: Boolean, hwidSent: Boolean): String = when {
+        limitReached -> "Достигнут лимит устройств на этой подписке. Уберите лишнее устройство в кабинете провайдера и обновите."
+        code == 401 || code == 403 || code == 404 || code == 410 ->
+            "Провайдер не принял ссылку (ответ $code). Проверьте, что она скопирована целиком и подписка не отключена."
+        code == 429 -> "Провайдер просит подождать: слишком много запросов. Обновите через несколько минут."
+        code !in 200..299 -> "Сайт провайдера временно не работает (ответ $code). Обновите позже."
+        parsed == null -> "В ответе не найдено ни одного сервера"
+        parsed.hwidRequired && !hwidSent -> "Провайдер просит ID устройства: включите переключатель у этой подписки."
+        parsed.notice.isNotBlank() -> "Провайдер ответил: ${parsed.notice.take(120)}"
+        else -> "По ссылке нет серверов. Проверьте, что скопирована именно ссылка на подписку."
+    }
+
+    private fun limitReached(conn: HttpURLConnection) =
+        listOf("x-hwid-max-devices-reached", "x-hwid-limit").any { conn.getHeaderField(it).equals("true", ignoreCase = true) }
+
     fun fetchDirect(sub: SubscriptionConfig, deviceId: String, timeoutMs: Int = 15000): FetchResult {
         val hwid = computeHwid(deviceId, sub.id)
         var lastError = "Неизвестная ошибка"
@@ -55,8 +75,10 @@ object SubscriptionFetcher {
                     }
                 }
                 val code = conn.responseCode
+                val limit = limitReached(conn)
                 if (code !in 200..299) {
-                    lastError = "HTTP $code"
+                    lastError = explain(code, null, limit, sub.sendHwid)
+                    if (limit) break
                     continue
                 }
                 val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
@@ -72,13 +94,14 @@ object SubscriptionFetcher {
                         expireEpochSec = userInfo.expire
                     )
                 }
-                lastError = when {
-                    parsed.hwidRequired -> "Сервер требует x-hwid — включите отправку HWID в настройках подписки"
-                    parsed.notice.isNotBlank() -> "Проверьте формат подписки"
-                    else -> "В ответе не найдено ни одного сервера"
-                }
+                lastError = explain(code, parsed, limit, sub.sendHwid)
+                if (limit) break
+            } catch (e: IOException) {
+                // Another User-Agent does not open a closed road, it would only repeat the wait.
+                lastError = "Сайт провайдера не открывается из этой сети. Подключитесь к Wi-Fi: серверы загрузятся сами, когда снова откроете приложение."
+                break
             } catch (e: Exception) {
-                lastError = "Не удалось загрузить подписку. Проверьте адрес и сеть."
+                lastError = "Ссылка записана с ошибкой. Скопируйте её у провайдера ещё раз."
             } finally {
                 conn?.disconnect()
             }
@@ -86,9 +109,9 @@ object SubscriptionFetcher {
         return FetchResult(ok = false, error = lastError)
     }
 
-    private data class UserInfo(val upload: Long = 0, val download: Long = 0, val total: Long = 0, val expire: Long = 0)
+    internal data class UserInfo(val upload: Long = 0, val download: Long = 0, val total: Long = 0, val expire: Long = 0)
 
-    private fun parseUserInfo(header: String): UserInfo {
+    internal fun parseUserInfo(header: String): UserInfo {
         if (header.isBlank()) return UserInfo()
         val map = header.split(';').mapNotNull { part ->
             val eq = part.indexOf('=')

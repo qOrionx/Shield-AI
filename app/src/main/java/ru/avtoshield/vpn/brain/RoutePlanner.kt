@@ -72,7 +72,7 @@ class RoutePlanner(
     ): RouteDecision {
         // 1. Automatic routes bypass LAN & Tailscale.
         if ((rule == null || rule.mode == AppRuleMode.AUTO) && SeedRules.isLanOrTailscaleIp(dstIp)) {
-            return RouteDecision(RouteKind.DIRECT)
+            return RouteDecision(RouteKind.DIRECT, pinned = true)
         }
 
         val whitelist = networkMode == NetworkMode.WHITELIST
@@ -86,7 +86,7 @@ class RoutePlanner(
         if (rule != null) {
             when (rule.mode) {
                 AppRuleMode.BLOCK -> return RouteDecision(RouteKind.BLOCK)
-                AppRuleMode.FORCE_DIRECT -> return RouteDecision(RouteKind.DIRECT)
+                AppRuleMode.FORCE_DIRECT -> return RouteDecision(RouteKind.DIRECT, pinned = true)
                 AppRuleMode.FORCE_DPI -> {
                     return if (!whitelist) {
                         RouteDecision(RouteKind.DPI_BYPASS, dpiStrategy = bestDpi, dropQuic = proto == "udp" && dstPort == 443)
@@ -98,7 +98,7 @@ class RoutePlanner(
                     val pinned = rule.pinnedServerKey?.let { key -> servers.firstOrNull { it.key == key && it.supported } }
                     val isDpiApp = SeedRules.classifyPackage(pkg) == SeedRules.AppProfile.DPI_PREFERRED || SeedRules.isDpiDomain(domain)
                     if (pinned != null) {
-                        return RouteDecision(RouteKind.VPN, serverKey = pinned.key, dropQuic = isDpiApp)
+                        return RouteDecision(RouteKind.VPN, serverKey = pinned.key, dropQuic = isDpiApp, pinned = true)
                     }
                     return RouteDecision(RouteKind.BLOCK)
                 }
@@ -174,7 +174,26 @@ class RoutePlanner(
         return pickVpnOrDirect(pkg, servers, whitelist = false, nowMs = nowMs)
     }
 
+    private data class Pick(val servers: List<ServerEntry>, val version: Long, val atMs: Long, val key: String?)
+    private val picks = java.util.concurrent.ConcurrentHashMap<String, Pick>()
+
+    /** Ranking goes through hundreds of servers, while applications open connections in bursts. */
     private fun pickVpnOrDirect(
+        pkg: String, servers: List<ServerEntry>, whitelist: Boolean,
+        preferGeminiTag: Boolean = false, dropQuic: Boolean = false, nowMs: Long
+    ): RouteDecision {
+        val id = "$pkg|$whitelist|$preferGeminiTag"
+        val version = scoreMatrix.version
+        val known = picks[id]?.takeIf { it.servers === servers && it.version == version && nowMs - it.atMs in 0..5_000L }
+        val key = if (known != null) known.key else {
+            rankServers(pkg, servers, whitelist, preferGeminiTag, dropQuic, nowMs).serverKey.ifBlank { null }
+                .also { picks[id] = Pick(servers, version, nowMs, it) }
+        }
+        return if (key != null) RouteDecision(RouteKind.VPN, serverKey = key, dropQuic = dropQuic)
+        else RouteDecision(RouteKind.DIRECT)
+    }
+
+    private fun rankServers(
         pkg: String,
         servers: List<ServerEntry>,
         whitelist: Boolean,

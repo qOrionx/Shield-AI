@@ -414,14 +414,19 @@ object SubscriptionParser {
         }
     }
 
+    private val bridgeLabel = Regex("""(?<!\p{L})(мост(ы|а|ом)?|bridge|relay)(?!\p{L})""")
+    private val whitelistLabel =
+        Regex("""бел(ый|ые|ых|ого|ым)\s+(спис|интернет)|white\s*-?list|(?<![\p{L}\d])(wl|бс|lte|обход)(?![\p{L}])""")
+
     fun detectTags(label: String): Set<ServerTag> {
         val low = label.lowercase()
         val tags = mutableSetOf<ServerTag>()
-        if (low.contains("белые списки") || low.contains("белый список") ||
-            Regex("""\b(wl|бс|whitelist)\b""").containsMatchIn(low)
-        ) {
+        // Providers name these servers differently: "Обход белых списков", "БС", "WL", "LTE №12", "Мобильный".
+        if (whitelistLabel.containsMatchIn(low)) {
             tags += ServerTag.WHITELIST
         }
+        // "Bridge": the entry point is inside the country and forwards abroad.
+        if (bridgeLabel.containsMatchIn(low)) tags += ServerTag.BRIDGE
         if (low.contains("gemini") || low.contains("джимини")) tags += ServerTag.GEMINI
         if (low.contains("youtube") || low.contains("ютуб")) tags += ServerTag.YOUTUBE
         if (low.contains("авто") || low.contains("auto")) tags += ServerTag.AUTO
