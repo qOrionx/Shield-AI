@@ -59,12 +59,13 @@ class ServerHealth(private val okTtlMs: Long = 15 * 60_000L, private val failTtl
     /**
      * Spare servers for instant switching: a bridge first, because it survives when foreign addresses get blocked,
      * then the fastest others. All have different addresses: one blocked address must not take everything down.
+     * When everything that works has the same address, another server of it is still better than none.
      */
     fun standby(servers: List<ServerEntry>, current: String, count: Int = 2, nowMs: Long = System.currentTimeMillis()): List<ServerEntry> {
         val used = hashSetOf(servers.firstOrNull { it.key == current }?.address.orEmpty())
         val live = live(servers, nowMs).filter { it.key != current }
         val bridge = live.firstOrNull { ServerTag.BRIDGE in it.tags && it.address !in used }
-        return (listOfNotNull(bridge) + live).filter { used.add(it.address) }.take(count)
+        return (listOfNotNull(bridge) + live).filter { used.add(it.address) }.ifEmpty { live }.take(count)
     }
 
     /** Live servers, best first: foreign exits before RU/BY ones, then by latency. */

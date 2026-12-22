@@ -90,6 +90,8 @@ class ServerHunterTest {
         assertEquals(listOf("bridge", "fast"), h.standby(listOf(cur, same, fast, bridge), "cur").map { it.key })
         h.fail("bridge")
         assertEquals(listOf("fast"), h.standby(listOf(cur, same, fast, bridge), "cur").map { it.key })
+        // Only one address works: its other server is the spare, otherwise the search would never end.
+        assertEquals(listOf("same"), h.standby(listOf(cur, same), "cur").map { it.key })
     }
 
     @Test
