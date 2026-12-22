@@ -69,6 +69,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
     private val refreshQueued = java.util.concurrent.atomic.AtomicBoolean(false)
     private var tunInterface: ParcelFileDescriptor? = null
     @Volatile private var rootTunnel: RootTunnel? = null
+    @Volatile private var otherVpnCallback: ConnectivityManager.NetworkCallback? = null
     private var monitorJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val uidPkgCache = ConcurrentHashMap<Int, String>()
@@ -141,6 +142,8 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
             null
         }
         rootTunnel = root
+        // Android turns the previous VPN off only for a VPN of its own; in transparent mode it is asked for that.
+        if (root != null) runCatching { prepare(this) }
         val pfd = root?.tun ?: openAndroidVpn()
         tunInterface = pfd
         goCore.registerCallbacks(this)
@@ -160,7 +163,34 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         app.brain.log("INFO", if (root != null) "VPN включён, прозрачный режим" else "VPN включён")
         updateNotification()
         registerNetworkWatcher()
+        if (root != null) watchOtherVpn()
         startBackgroundMonitor()
+    }
+
+    /**
+     * Android does not know about the transparent mode and lets another VPN start beside it. Each would then
+     * send the connections of the other through itself, and nothing loads. The one turned on last stays.
+     */
+    private fun watchOtherVpn() {
+        val req = NetworkRequest.Builder()
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val callback = this
+                scope.launch(serial) {
+                    // The VPN that was on before us needs a moment to disappear.
+                    delay(1_500)
+                    if (otherVpnCallback !== callback || destroyed) return@launch
+                    if (connectivityManager.getNetworkCapabilities(network) == null) return@launch
+                    app.brain.log("INFO", "Включён другой VPN: два сразу мешают друг другу, поэтому «Щит AI» выключается")
+                    stopSelf()
+                }
+            }
+        }
+        otherVpnCallback = cb
+        runCatching { connectivityManager.registerNetworkCallback(req, cb) }
     }
 
     private fun openAndroidVpn(): ParcelFileDescriptor {
@@ -188,6 +218,8 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         monitorJob?.cancel()
         monitorJob = null
         unregisterNetworkWatcher()
+        otherVpnCallback?.let { cb -> runCatching { connectivityManager.unregisterNetworkCallback(cb) } }
+        otherVpnCallback = null
         app.brain.setVpnRunning(false)
         app.sharing.stop()
         app.goCore.stopTun()
