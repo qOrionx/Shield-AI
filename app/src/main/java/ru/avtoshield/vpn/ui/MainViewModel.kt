@@ -73,7 +73,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ProbeRequest(RouteKind.VPN, serverKey = key,
                         url = "https://connectivitycheck.gstatic.com/generate_204", timeoutMs = 5500)
                 ) else null
-                measurements.update { it + (key to (result?.takeIf { r -> r.ok }?.latencyMs ?: -1L)) }
+                measurements.update { it + (key to (result?.takeIf { r -> r.ok }?.let { r -> r.rttMs.takeIf { it > 0 } ?: r.latencyMs } ?: -1L)) }
             } finally { searching.value = false }
         }
     }

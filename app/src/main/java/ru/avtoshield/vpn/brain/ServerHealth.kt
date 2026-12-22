@@ -9,7 +9,7 @@ import ru.avtoshield.vpn.model.ServerTag
  * Results are valid only for the network they were measured on: call [reset] when it changes.
  */
 class ServerHealth(private val okTtlMs: Long = 15 * 60_000L, private val failTtlMs: Long = 5 * 60_000L) {
-    private data class Mark(val ok: Boolean, val latencyMs: Long, val atMs: Long)
+    private data class Mark(val ok: Boolean, val latencyMs: Long, val atMs: Long, val pingMs: Long = 0L)
 
     private val marks = HashMap<String, Mark>()
 
@@ -24,9 +24,9 @@ class ServerHealth(private val okTtlMs: Long = 15 * 60_000L, private val failTtl
     }
 
     @Synchronized
-    fun ok(key: String, latencyMs: Long, nowMs: Long = System.currentTimeMillis()) {
+    fun ok(key: String, latencyMs: Long, pingMs: Long = 0L, nowMs: Long = System.currentTimeMillis()) {
         if (marks[key]?.ok != true) version++
-        marks[key] = Mark(true, latencyMs, nowMs)
+        marks[key] = Mark(true, latencyMs, nowMs, pingMs)
     }
 
     @Synchronized
@@ -46,6 +46,10 @@ class ServerHealth(private val okTtlMs: Long = 15 * 60_000L, private val failTtl
     @Synchronized
     fun latency(key: String, nowMs: Long = System.currentTimeMillis()): Long? =
         marks[key]?.takeIf { it.ok && nowMs - it.atMs < okTtlMs }?.latencyMs
+
+    /** Phone to site and back on a ready connection: what is usually called ping. */
+    @Synchronized
+    fun ping(key: String): Long? = marks[key]?.takeIf { it.ok && it.pingMs > 0 }?.pingMs
 
     /** How long ago the server was confirmed; huge when never. */
     @Synchronized

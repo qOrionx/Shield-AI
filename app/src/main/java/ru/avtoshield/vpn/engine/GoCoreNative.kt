@@ -204,14 +204,14 @@ class GoCoreNative : ProxyEngineBackend {
         exec("update_tun", payload)
     }
 
-    override fun openPorts(targets: Collection<Pair<String, Int>>, timeoutMs: Int): Set<Pair<String, Int>> {
+    override fun openPorts(targets: Collection<Pair<String, Int>>, timeoutMs: Int): Map<Pair<String, Int>, Long> {
         val list = targets.toList()
         val data = exec("open_ports", buildJsonObject {
             put("hosts", json.encodeToJsonElement(list.map { it.first }))
             put("ports", json.encodeToJsonElement(list.map { it.second }))
             put("timeoutMs", timeoutMs)
-        }).getOrNull() ?: return emptySet()
-        return data.jsonArray.mapNotNullTo(HashSet()) { list.getOrNull(it.jsonPrimitive.content.toInt()) }
+        }).getOrNull() ?: return emptyMap()
+        return data.jsonArray.map { it.jsonPrimitive.content.toLong() }.zip(list).filter { it.first >= 0 }.associate { (ms, target) -> target to ms }
     }
 
     override fun lastAnswerMs(key: String): Long? =

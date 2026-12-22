@@ -121,7 +121,7 @@ class BrainController(
     /** The server that carries everything without a rule of its own; null when there is none. */
     private val _activeServer = MutableStateFlow<ServerEntry?>(null)
     val activeServer: StateFlow<ServerEntry?> = _activeServer.asStateFlow()
-    fun latencyOf(server: ServerEntry): Long = health.latency(server.key) ?: server.globalLatencyMs
+    fun latencyOf(server: ServerEntry): Long = health.ping(server.key) ?: health.latency(server.key) ?: server.globalLatencyMs
 
     private val _lastActivePkg = MutableStateFlow("")
     val lastActivePkg: StateFlow<String> = _lastActivePkg.asStateFlow()
@@ -568,12 +568,12 @@ class BrainController(
     }
 
     /** Real request through one server. Returns latency, or null when it does not work. */
-    private fun probeServer(key: String, timeoutMs: Int = 4500): Long? {
+    private fun probeServer(key: String, timeoutMs: Int = 4500): Timing? {
         if (!ensureServerLoaded(key)) return null
         val res = backend.probeUrl(
             ProbeRequest(RouteKind.VPN, serverKey = key, url = HEALTH_URL, timeoutMs = timeoutMs)
         )
-        if (res.ok) return res.latencyMs.coerceAtLeast(1)
+        if (res.ok) return Timing(res.latencyMs.coerceAtLeast(1), res.rttMs)
         // Hundreds of candidates are tried: do not keep dead ones loaded in the core.
         if (key != defaultVpnKey && !health.isLive(key)) unloadServer(key)
         return null
@@ -618,6 +618,7 @@ class BrainController(
             // Nothing works: retry soon, but do not hammer the network and battery.
             nextHuntMs = System.currentTimeMillis() + if (found > 0) 20_000L else 60_000L
             refreshSilentSubscriptions()
+            if (found > 0) scope.launch { findFastest() }
         } finally {
             _huntStatus.value = ""
             hunting.set(false)
@@ -625,6 +626,31 @@ class BrainController(
             if (vpnRunning.value && (netId != _networkId.value || mode != _networkMode.value)) {
                 scope.launch { huntServers("сеть изменилась") }
             }
+        }
+    }
+
+    private val fastestAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** Once per network in several hours: the first live server is found in seconds, the nearest one takes a full look. */
+    private suspend fun findFastest() {
+        val id = goodId()
+        val now = System.currentTimeMillis()
+        if (!vpnRunning.value || now - (fastestAt[id] ?: 0L) < FASTEST_EVERY_MS || !hunting.compareAndSet(false, true)) return
+        val netId = _networkId.value
+        val mode = _networkMode.value
+        try {
+            val valid = { vpnRunning.value && netId == _networkId.value && mode == _networkMode.value }
+            val before = health.latency(defaultVpnKey)
+            val expired = refreshExpired()
+            val best = hunter.findFastest(_servers.value.filter { it.subscriptionId !in expired }, valid) ?: return
+            fastestAt[id] = now
+            useLiveServers()
+            lastGood[id] = health.live(_servers.value).take(8).map { it.key }
+            persistSoon()
+            log("SWITCH", "Самый быстрый сервер: ${best.label}, сайт открывается за ${health.latency(best.key)} мс" +
+                (before?.let { " (было $it)" } ?: "") + ", пинг ${health.ping(best.key) ?: "—"} мс")
+        } finally {
+            hunting.set(false)
         }
     }
 
@@ -700,21 +726,21 @@ class BrainController(
                 else -> coroutineScope {
                     val other = async(Dispatchers.IO) { probeServer(first.key, wait) }
                     probeServer(key, wait) ?: run {
-                        spareAlive = other.await()?.also { health.ok(first.key, it) } != null
+                        spareAlive = other.await()?.also { health.ok(first.key, it.openMs, it.pingMs) } != null
                         if (spareAlive) null else probeServer(key, wait)
                     }
                 }
             }
             if (ms != null) {
-                health.ok(key, ms)
+                health.ok(key, ms.openMs, ms.pingMs)
             } else {
                 if (key.isNotBlank()) markDead(key)
                 // Check a spare before switching to it, so that one dead server is not replaced with another.
                 val spare = health.standby(_servers.value, key, count = 4)
                 for (s in spare) {
-                    val lat = health.latency(s.key)?.takeIf { spareAlive && s.key == first?.key } ?: probeServer(s.key)
+                    val known = health.latency(s.key)?.takeIf { spareAlive && s.key == first?.key }
+                    val lat = known ?: probeServer(s.key)?.also { health.ok(s.key, it.openMs, it.pingMs) }?.openMs
                     if (lat == null) { markDead(s.key); continue }
-                    health.ok(s.key, lat)
                     val kind = if (ServerTag.BRIDGE in s.tags) "мост" else "запасной сервер"
                     log("SWITCH", "Сервер перестал отвечать, включён $kind ($lat мс)")
                     preferred = s.key
@@ -735,7 +761,7 @@ class BrainController(
     private fun refreshStandby(current: String) {
         val old = health.standby(_servers.value, current).firstOrNull { health.age(it.key) > STANDBY_CHECK_MS } ?: return
         val lat = probeServer(old.key)
-        if (lat != null) health.ok(old.key, lat) else { markDead(old.key); useLiveServers() }
+        if (lat != null) health.ok(old.key, lat.openMs, lat.pingMs) else { markDead(old.key); useLiveServers() }
     }
 
     /** Coalesces frequent saves: the state is large and is encrypted in full every time. */
@@ -1253,7 +1279,7 @@ class BrainController(
         val fastest = live.firstOrNull()
         val keep = current != null && fastest != null &&
             (ServerHealth.isDomesticExit(fastest) || !ServerHealth.isDomesticExit(current)) &&
-            (health.latency(current.key) ?: 0) < 2 * (health.latency(fastest.key) ?: 0) + 300
+            (health.latency(current.key) ?: 0) < (health.latency(fastest.key) ?: 0) * 5 / 4 + 60
         val best = (if (keep) current else fastest) ?: if (wl) {
             scoreMatrix.bestWhitelistVerifiedServer(srvs)
                 ?: scoreMatrix.bestServer(
@@ -1361,6 +1387,7 @@ class BrainController(
         /** With traffic flowing or a recent check there is nothing to verify. */
         const val IDLE_CHECK_MS = 60_000L
         const val STANDBY_CHECK_MS = 8 * 60_000L
+        private const val FASTEST_EVERY_MS = 6 * 3600_000L
         const val HEALTH_URL = "https://connectivitycheck.gstatic.com/generate_204"
     }
 

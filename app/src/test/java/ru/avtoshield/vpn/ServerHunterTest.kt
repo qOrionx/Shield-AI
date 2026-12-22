@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test
 import ru.avtoshield.vpn.brain.ScoreMatrix
 import ru.avtoshield.vpn.brain.ServerHealth
 import ru.avtoshield.vpn.brain.ServerHunter
+import ru.avtoshield.vpn.brain.Timing
 import ru.avtoshield.vpn.model.ServerEntry
 import ru.avtoshield.vpn.model.ServerTag
 import ru.avtoshield.vpn.subscription.SubscriptionParser
@@ -32,12 +33,32 @@ class ServerHunterTest {
             (1..300).map { srv("l$it", "LTE $it", "10.1.${it % 60}.1") }
         val probed = Collections.synchronizedList(mutableListOf<String>())
         val health = ServerHealth()
-        val hunter = ServerHunter(health, openPorts = { t -> t.filterTo(HashSet()) { it.first == "10.1.7.1" || it.first == "10.1.8.1" } }) { s ->
-            probed += s.key; if (s.address == "10.1.7.1") 400L else null
+        val hunter = ServerHunter(health, openPorts = { t -> t.filter { it.first == "10.1.7.1" || it.first == "10.1.8.1" }.associateWith { 50L } }) { s ->
+            probed += s.key; if (s.address == "10.1.7.1") Timing(400) else null
         }
         assertTrue(hunter.hunt(all, whitelist = true) > 0)
         assertTrue(probed.size <= 10, "probed ${probed.size}")
         assertEquals("10.1.7.1", health.live(all).first().address)
+    }
+
+    @Test
+    fun `the fastest server is found wherever it stands and a near one behind a slow road is not chosen`() = runTest {
+        val all = (1..400).map { srv("n$it", "Germany $it", "10.0.${it / 200}.${it % 200}") } + srv("ru", "🇷🇺 Москва", "10.9.9.9")
+        val connect = all.associate { (it.address to it.port) to 100L + it.key.hashCode().mod(300) }.toMutableMap()
+        connect["10.0.1.150" to 443] = 20L // n350: the entrance is near, the road behind it is long
+        connect["10.0.1.190" to 443] = 40L // n390: the fastest
+        connect["10.9.9.9" to 443] = 5L
+        val tries = java.util.concurrent.ConcurrentHashMap<String, Int>()
+        val health = ServerHealth()
+        val hunter = ServerHunter(health, openPorts = { t -> t.associateWith { connect.getValue(it) } }) { s ->
+            tries.merge(s.key, 1, Int::plus)
+            when (s.key) { "n350" -> Timing(1500, 400); "n390" -> Timing(210, 60); else -> Timing(600 + connect.getValue(s.address to s.port), 200) }
+        }
+        assertEquals("n390", hunter.findFastest(all)?.key)
+        assertEquals("n390", health.live(all).first().key)
+        assertEquals(60L, health.ping("n390"))
+        assertTrue(tries.size <= 35 && !tries.containsKey("ru"), "probed ${tries.size}")
+        assertEquals(3, tries["n390"])
     }
 
     @Test
@@ -54,7 +75,7 @@ class ServerHunterTest {
     fun `foreign exits go before domestic ones and marks expire`() {
         val ru = srv("ru", "🇷🇺 LTE Москва", "a"); val ch = srv("ch", "🇨🇭 LTE", "b")
         val h = ServerHealth(okTtlMs = 1000)
-        h.ok("ru", 50, 0); h.ok("ch", 900, 0)
+        h.ok("ru", 50, nowMs = 0); h.ok("ch", 900, nowMs = 0)
         assertEquals(listOf("ch", "ru"), h.live(listOf(ru, ch), 500).map { it.key })
         assertTrue(h.live(listOf(ru, ch), 1000).isEmpty())
     }

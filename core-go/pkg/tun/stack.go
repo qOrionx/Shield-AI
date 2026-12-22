@@ -214,6 +214,9 @@ func (st *Stack) UpdateConfig(mode protocol.NetworkMode, networkID, localDNS, re
 		// Sockets of the previous network are dead, but nobody will tell the applications.
 		st.dns.clear()
 		st.paths.clear()
+		if e, ok := st.eng.(interface{ DropSpares() }); ok {
+			e.DropSpares()
+		}
 		st.closeDNSSessions()
 		st.dropFlows(func(string) bool { return true })
 	} else if len(dropped) > 0 {

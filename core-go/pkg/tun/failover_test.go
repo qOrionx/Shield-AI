@@ -52,7 +52,10 @@ func (e *fakeEngine) Dial(ctx context.Context, key, network, addr string) (net.C
 			if err != nil {
 				return
 			}
-			if e.get(key) != "ok" {
+			if m := e.get(key); m != "ok" {
+				if m == "lossy" { // only the first packet is lost
+					e.set(key, "ok")
+				}
 				continue
 			}
 			time.Sleep(e.delay)
@@ -185,6 +188,18 @@ func TestDNSSwitchesToStandby(t *testing.T) {
 	r := st.resolveDNS(dnsQuery(9, "example.org"))
 	if len(r) < 12 || r[7] != 1 || time.Since(start) > 1500*time.Millisecond {
 		t.Fatalf("%v %v", r, time.Since(start))
+	}
+}
+
+func TestLostDNSPacketIsRepeated(t *testing.T) {
+	st, eng := newTestStack(t, map[string]string{"A": "lossy"})
+	start := time.Now()
+	r := st.resolveDNS(dnsQuery(7, "example.org"))
+	if len(r) < 12 || r[3]&0x0F != 0 || r[1] != 7 {
+		t.Fatalf("no answer: %v", r)
+	}
+	if d := time.Since(start); d > dnsRepeat+300*time.Millisecond || eng.count("A") != 1 {
+		t.Fatalf("took %v, streams %d", d, eng.count("A"))
 	}
 }
 

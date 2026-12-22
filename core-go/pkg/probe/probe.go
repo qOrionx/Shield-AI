@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
 	"time"
 
@@ -51,7 +52,7 @@ func ProbeURL(ctx context.Context, eng engine.ProxyEngine, dpiStore *dpi.Strateg
 			if eng == nil {
 				return nil, fmt.Errorf("proxy engine unavailable")
 			}
-			return eng.Dial(dctx, req.ServerKey, network, addr)
+			return eng.Dial(engine.Cold(dctx), req.ServerKey, network, addr)
 		case protocol.RouteDpiBypass:
 			stratName := req.Strategy
 			if stratName == "" && dpiStore != nil {
@@ -104,12 +105,21 @@ func ProbeURL(ctx context.Context, eng engine.ProxyEngine, dpiStore *dpi.Strateg
 		httpReq.Header.Set(k, v)
 	}
 
+	var asked, answered time.Time
+	httpReq = httpReq.WithContext(httptrace.WithClientTrace(httpReq.Context(), &httptrace.ClientTrace{
+		WroteRequest:         func(httptrace.WroteRequestInfo) { asked = time.Now() },
+		GotFirstResponseByte: func() { answered = time.Now() },
+	}))
 	resp, err := client.Do(httpReq)
 	lat := time.Since(start).Milliseconds()
 	if err != nil {
 		return protocol.ProbeResult{OK: false, LatencyMs: lat, Error: err.Error()}
 	}
 	defer resp.Body.Close()
+	rtt := int64(0)
+	if d := answered.Sub(asked); !asked.IsZero() && d > 0 {
+		rtt = max(d.Milliseconds(), 1)
+	}
 
 	finalURL := ""
 	if resp.Request != nil && resp.Request.URL != nil {
@@ -142,6 +152,7 @@ func ProbeURL(ctx context.Context, eng engine.ProxyEngine, dpiStore *dpi.Strateg
 		OK:            ok,
 		StatusCode:    resp.StatusCode,
 		LatencyMs:     lat,
+		RttMs:         rtt,
 		FinalURL:      finalURL,
 		BodySnippet:   snippet,
 		RegionBlocked: regionBlocked,

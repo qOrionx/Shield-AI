@@ -18,7 +18,8 @@ import (
 
 const (
 	dnsTimeout     = 4 * time.Second
-	dnsHedge       = 1200 * time.Millisecond // then ask a standby server, or answer with an expired record
+	dnsRepeat      = 400 * time.Millisecond  // a lost packet is sent again without waiting for a timeout
+	dnsHedge       = 1000 * time.Millisecond // then ask a standby server, or answer with an expired record
 	dnsSessionIdle = 30 * time.Second
 	dnsMinTTL      = 30 * time.Second
 	dnsMaxTTL      = time.Hour
@@ -233,14 +234,22 @@ func (s *dnsSession) exchange(ctx context.Context, query []byte) []byte {
 		s.close()
 		return nil
 	}
-	select {
-	case resp := <-ch:
-		copy(resp[:2], query[:2])
-		return resp
-	case <-s.closed:
-		return nil
-	case <-ctx.Done():
-		return nil
+	again := time.NewTicker(dnsRepeat)
+	defer again.Stop()
+	for repeats := 0; ; {
+		select {
+		case resp := <-ch:
+			copy(resp[:2], query[:2])
+			return resp
+		case <-again.C:
+			if repeats++; repeats <= 3 {
+				_, _ = s.conn.Write(out)
+			}
+		case <-s.closed:
+			return nil
+		case <-ctx.Done():
+			return nil
+		}
 	}
 }
 
