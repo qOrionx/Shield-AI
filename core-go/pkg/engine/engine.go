@@ -68,3 +68,11 @@ type ErrUnknownEngine struct {
 func (e ErrUnknownEngine) Error() string {
 	return "unknown proxy engine: " + e.Name
 }
+
+type coldKey struct{}
+
+// Cold asks Dial for a connection opened from nothing instead of one opened in advance, so that servers can be compared.
+func Cold(ctx context.Context) context.Context { return context.WithValue(ctx, coldKey{}, true) }
+
+// IsCold tells whether the context came from Cold.
+func IsCold(ctx context.Context) bool { return ctx.Value(coldKey{}) != nil }

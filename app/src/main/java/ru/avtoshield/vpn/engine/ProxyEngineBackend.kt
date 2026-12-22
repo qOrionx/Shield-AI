@@ -47,8 +47,8 @@ interface ProxyEngineBackend {
         ownHosts: List<String> = emptyList()
     )
 
-    /** Which of the addresses accept a TCP connection. */
-    fun openPorts(targets: Collection<Pair<String, Int>>, timeoutMs: Int = 2500): Set<Pair<String, Int>>
+    /** The addresses that accept a TCP connection, with the milliseconds it took. */
+    fun openPorts(targets: Collection<Pair<String, Int>>, timeoutMs: Int = 2500): Map<Pair<String, Int>, Long>
 
     /** Milliseconds since real traffic last came back through the server, or null. */
     fun lastAnswerMs(key: String): Long?

@@ -62,7 +62,8 @@ type ProbeRequest struct {
 type ProbeResult struct {
 	OK            bool   `json:"ok"`
 	StatusCode    int    `json:"statusCode"`
-	LatencyMs     int64  `json:"latencyMs"`
+	LatencyMs     int64  `json:"latencyMs"`       // everything: connection, handshakes, request
+	RttMs         int64  `json:"rttMs,omitempty"` // only the request and its answer on a ready connection
 	FinalURL      string `json:"finalUrl,omitempty"`
 	BodySnippet   string `json:"bodySnippet,omitempty"`
 	RegionBlocked bool   `json:"regionBlocked,omitempty"`

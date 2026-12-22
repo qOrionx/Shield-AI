@@ -181,6 +181,7 @@ data class ProbeResult(
     val ok: Boolean = false,
     val statusCode: Int = 0,
     val latencyMs: Long = 0L,
+    val rttMs: Long = 0L,
     val finalUrl: String = "",
     val bodySnippet: String = "",
     val regionBlocked: Boolean = false,
