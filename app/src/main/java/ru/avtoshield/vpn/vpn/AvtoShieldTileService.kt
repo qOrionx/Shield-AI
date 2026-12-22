@@ -2,7 +2,6 @@ package ru.avtoshield.vpn.vpn
 
 import android.app.PendingIntent
 import android.content.Intent
-import android.net.VpnService
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
@@ -23,7 +22,7 @@ class AvtoShieldTileService : TileService() {
         if (running) {
             startService(Intent(this, AvtoShieldVpnService::class.java).setAction(AvtoShieldVpnService.ACTION_STOP))
         } else {
-            val prep = VpnService.prepare(this)
+            val prep = AvtoShieldVpnService.consent(this)
             if (prep != null) {
                 val main = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -46,7 +45,7 @@ class AvtoShieldTileService : TileService() {
         val app = application as AvtoShieldApp
         val running = app.brain.vpnRunning.value
         tile.state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.subtitle = app.brain.connection.state.value.title
+        tile.subtitle = app.brain.connection.state.value.title(app.brain.hasServers)
         tile.updateTile()
     }
 }
