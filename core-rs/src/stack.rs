@@ -1,6 +1,6 @@
 //! Every connection of the applications passes here: whose it is, where it goes, and how it ended.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -20,16 +20,21 @@ use xray_transport::{BoxedTransportStream, TransportStream};
 use crate::dns::{self, Cache, Sessions};
 use crate::dpi;
 use crate::engine::{target, Servers};
-use crate::failover::{Opened, Paths, Pulse};
+use crate::failover::{Opened, Paths, Pulse, QUIC_ASK_AGAIN};
 use crate::hooks::{self, Kind, Route};
 use crate::net::{self, describe};
-use crate::sniff;
+use crate::{quic, sniff};
 
 /// The DNS server given to applications (see AvtoShieldVpnService).
 const TUN_DNS: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 111, 0, 2));
 const STALL_AFTER: Duration = Duration::from_secs(8);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const QUIC_REFUSED_FOR: Duration = Duration::from_secs(60);
+/// A QUIC connection that came here from another server must be recognised by the site in that time.
+const KEEP_AWAKE: Duration = Duration::from_secs(16);
+/// The same for a new one.
+const QUIC_WAIT: Duration = Duration::from_millis(3000);
+const QUIC_MOVED_WAIT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Default)]
 pub struct Config {
@@ -47,6 +52,12 @@ pub struct Config {
     pub own_hosts: Vec<String>,
     /// The interface was made by the root helper, Android itself knows nothing about it.
     pub root: bool,
+    /// QUIC may go through servers that pass datagrams.
+    pub quic: bool,
+    /// A server over TCP beside one over UDP. A session over UDP has to say something every half a minute, so what is
+    /// silent for hours (notifications, mail) goes here, and so does everything new while the screen is off.
+    pub quiet: String,
+    pub awake: bool,
     /// Servers of a guest: no rules, no telemetry, nothing past a server.
     pub guests: Vec<String>,
 }
@@ -88,6 +99,9 @@ pub struct Stack {
     store: Arc<dpi::Store>,
     names: Mutex<HashMap<IpAddr, Arc<str>>>,
     pub dead_direct: Mutex<HashMap<String, Instant>>,
+    kept_awake: Mutex<HashSet<String>>,
+    /// Sites that do not answer over QUIC.
+    quic_dead: Mutex<HashMap<IpAddr, Instant>>,
     quic_refused: Mutex<HashMap<(SocketAddr, SocketAddr), Instant>>,
     pub paths: Mutex<Paths>,
     flows: Mutex<HashMap<u64, Flow>>,
@@ -111,6 +125,8 @@ impl Stack {
             store,
             names: Mutex::default(),
             dead_direct: Mutex::default(),
+            kept_awake: Mutex::default(),
+            quic_dead: Mutex::default(),
             quic_refused: Mutex::default(),
             paths: Mutex::default(),
             flows: Mutex::default(),
@@ -149,7 +165,8 @@ impl Stack {
                 servers.network_changed();
             }
             self.close_dns_sessions();
-            self.drop_flows(|_| true);
+            let servers = self.servers.as_ref();
+            self.drop_flows(|key| key.is_empty() || !servers.is_some_and(|servers| servers.stays(key)));
         } else if !dropped.is_empty() {
             self.drop_flows(|key| !key.is_empty() && dropped.iter().any(|dropped| dropped == key));
         }
@@ -171,11 +188,37 @@ impl Stack {
 
     // ---- Connections that are open ----
 
-    fn track(&self, key: &str) -> (u64, watch::Receiver<bool>) {
+    fn track(self: &Arc<Self>, key: &str) -> (u64, watch::Receiver<bool>) {
+        if !key.is_empty() && self.servers.as_ref().is_some_and(|servers| servers.stays(key)) {
+            let mut kept = self.kept_awake.lock().unwrap();
+            if kept.insert(key.to_owned()) {
+                tokio::spawn(self.clone().keep_awake(key.to_owned()));
+            }
+        }
         let id = self.next_flow.fetch_add(1, Ordering::Relaxed);
         let (close, closed) = watch::channel(self.stopped());
         self.flows.lock().unwrap().insert(id, Flow { key: key.to_owned(), close });
         (id, closed)
+    }
+
+    /// Connections inside a session over UDP die when it is silent for half a minute. While the phone is in use it is
+    /// kept alive, otherwise it may go: the radio must sleep.
+    async fn keep_awake(self: Arc<Self>, key: String) {
+        let mut nudged = Tick::now();
+        loop {
+            sleep(KEEP_AWAKE / 2).await;
+            let used = self.flows.lock().unwrap().values().any(|flow| flow.key == key);
+            if !used || self.stopped() {
+                self.kept_awake.lock().unwrap().remove(&key);
+                return;
+            }
+            if self.config().awake && self.pulse_of(&key).idle().min(nudged.elapsed()) > KEEP_AWAKE {
+                nudged = Tick::now();
+                if let Some(servers) = &self.servers {
+                    servers.nudge(&key);
+                }
+            }
+        }
     }
 
     /// Closes connections so that applications connect again now instead of waiting for a timeout.
@@ -269,6 +312,14 @@ impl Stack {
             None => self.name_of(ip),
         };
         let (pkg, mut route) = self.route(false, flow, &domain, &cfg).await;
+        let web = matches!(port, 80 | 443 | 8080 | 8443);
+        if route.kind == Kind::Vpn && !route.pinned && !cfg.quiet.is_empty() && !(web && cfg.awake) {
+            if let Some(servers) = self.servers.as_ref().filter(|servers| servers.stays(&route.server)) {
+                if servers.has(&cfg.quiet) {
+                    route.server.clone_from(&cfg.quiet);
+                }
+            }
+        }
 
         // While only the allowed sites open, inspection is not what stands in the way.
         if cfg.whitelist && route.kind == Kind::Bypass {
@@ -440,21 +491,17 @@ impl Stack {
         let (pkg, route) = self.route(true, addresses, &domain, &cfg).await;
         let mut kind = route.kind;
         if port == 443 {
-            // QUIC inside a TCP tunnel encrypts and confirms everything twice, and many servers refuse it. Told
-            // that nobody listens, the application takes TCP at once.
+            // Many servers refuse QUIC. Told that nobody listens, the application takes TCP at once.
             let host = if domain.is_empty() { ip.to_string() } else { domain.clone() };
-            let refuse = route.drop_quic
-                || kind == Kind::Vpn
+            let refuse = route.drop_quic && kind != Kind::Vpn
+                || self.quic_dead.lock().unwrap().get(&ip).is_some_and(|at| at.elapsed() < QUIC_ASK_AGAIN)
+                || kind == Kind::Vpn && !(cfg.quic && self.passes_quic(&self.candidates(&route.server, route.pinned)[0]))
                 || !cfg.whitelist && kind == Kind::Bypass
                 || kind == Kind::Direct
                     && !route.pinned
                     && (!self.direct_ok(&host) || !cfg.ipv6 && ip.is_ipv6());
             if refuse {
-                let mut refused = self.quic_refused.lock().unwrap();
-                if refused.len() >= 2048 {
-                    refused.clear();
-                }
-                refused.insert(pair, Instant::now());
+                self.refuse_quic(pair);
                 return UdpServed::Unreachable;
             }
         }
@@ -500,10 +547,22 @@ impl Stack {
         let seen = Seen::default();
         let last = Mutex::new(Tick::now());
         let replies = flow.replies();
+        let pulse = (!key.is_empty()).then(|| self.pulse_of(&key));
+        // QUIC survives a change of the server: its next packet simply opens a new flow here. But only if the site
+        // recognises the connection, otherwise the application has to be told.
+        let moved = AtomicBool::new(false);
         let up = async {
+            let mut begun = false;
             while let Some(datagram) = flow.recv().await {
+                if !begun {
+                    begun = true;
+                    moved.store(port == 443 && !quic::begins(&datagram), Ordering::Relaxed);
+                }
                 if !remote.send(&datagram).await {
                     return;
+                }
+                if let Some(pulse) = pulse.as_ref().filter(|_| seen.rx.load(Ordering::Relaxed) > 0) {
+                    pulse.sent();
                 }
                 *last.lock().unwrap() = Tick::now();
                 seen.tx.fetch_add(datagram.len() as u64, Ordering::Relaxed);
@@ -513,13 +572,32 @@ impl Stack {
         let down = async {
             while let Some(datagram) = remote.recv().await {
                 let len = datagram.len() as u64;
+                let greeted = port == 443 && quic::is_answer(&datagram);
                 if !replies.send(datagram.into()).await {
                     return;
                 }
                 *last.lock().unwrap() = Tick::now();
+                if let Some(pulse) = &pulse {
+                    pulse.got(len);
+                    if greeted {
+                        self.note_quic(&key, true);
+                    }
+                }
                 seen.rx.fetch_add(len, Ordering::Relaxed);
                 self.received.fetch_add(len, Ordering::Relaxed);
             }
+        };
+        let unknown = async {
+            if port == 443 && !key.is_empty() {
+                sleep(QUIC_MOVED_WAIT).await;
+                if !moved.load(Ordering::Relaxed) {
+                    sleep(QUIC_WAIT - QUIC_MOVED_WAIT).await;
+                }
+                if seen.rx.load(Ordering::Relaxed) == 0 && seen.tx.load(Ordering::Relaxed) > 0 {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
         };
         let idle = async {
             loop {
@@ -530,15 +608,35 @@ impl Stack {
                 sleep_until(until).await;
             }
         };
-        tokio::select! {
-            () = up => {}
-            () = down => {}
-            () = idle => {}
-            _ = close.wait_for(|closed| *closed) => {}
-        }
+        let served = tokio::select! {
+            () = up => UdpServed::Done,
+            () = down => UdpServed::Done,
+            () = idle => UdpServed::Done,
+            () = unknown => {
+                if !moved.load(Ordering::Relaxed) {
+                    self.note_quic(&key, false);
+                    let mut dead = self.quic_dead.lock().unwrap();
+                    if dead.len() >= 512 {
+                        dead.clear();
+                    }
+                    dead.insert(ip, Instant::now());
+                }
+                self.refuse_quic(pair);
+                UdpServed::Unreachable
+            }
+            _ = close.wait_for(|closed| *closed) => UdpServed::Done,
+        };
         self.flows.lock().unwrap().remove(&id);
         self.finish(event, &seen);
-        UdpServed::Done
+        served
+    }
+
+    fn refuse_quic(&self, pair: (SocketAddr, SocketAddr)) {
+        let mut refused = self.quic_refused.lock().unwrap();
+        if refused.len() >= 2048 {
+            refused.clear();
+        }
+        refused.insert(pair, Instant::now());
     }
 
     fn finish(&self, mut event: Event, seen: &Seen) {
@@ -549,7 +647,7 @@ impl Stack {
     }
 }
 
-struct Direct(tokio::net::UdpSocket);
+pub struct Direct(pub tokio::net::UdpSocket);
 
 #[async_trait::async_trait]
 impl crate::engine::Datagrams for Direct {
@@ -671,7 +769,7 @@ impl Relay {
         self.seen.rx.fetch_add(n, Ordering::Relaxed);
         self.stack.received.fetch_add(n, Ordering::Relaxed);
         if let Some(pulse) = &self.pulse {
-            pulse.got();
+            pulse.got(n);
         }
     }
 }

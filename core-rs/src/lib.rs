@@ -8,6 +8,8 @@ mod failover;
 mod hooks;
 mod net;
 mod probe;
+mod quic;
+mod relay;
 mod share;
 mod sniff;
 mod stack;
@@ -126,6 +128,12 @@ impl Runtime {
                 self.engine().await?.upsert(&key, &p["outbound"])?;
                 json!({"key": key})
             }
+            "lead_server" => {
+                let led = self.engine().await?.lead(&text(p, "key"), &p["outbound"])?;
+                json!({"led": led})
+            }
+            "quic_passes" => json!({"passes": quic::passes(&*self.engine().await?, &text(p, "key")).await}),
+            "way" => json!({"way": self.engine().await?.way(&text(p, "key"))}),
             "remove_server" => {
                 let key = text(p, "key");
                 self.engine().await?.remove(&key);
@@ -236,6 +244,9 @@ impl Runtime {
             standby: Vec::new(),
             own_hosts: list(&p["ownHosts"]),
             root: flag(p, "rootMode"),
+            quic: p["quic"] != false,
+            quiet: text(p, "quiet"),
+            awake: p["awake"] != false,
             guests: Vec::new(),
         };
         self.use_local_dns(Some(&cfg));
@@ -283,11 +294,18 @@ impl Runtime {
             cfg.server = text(p, "defaultVpnKey");
             cfg.standby = list(&p["standby"]);
             cfg.own_hosts = list(&p["ownHosts"]);
+            cfg.quic = p["quic"] != false;
+            cfg.quiet = text(p, "quiet");
+            cfg.awake = p["awake"] != false;
         };
         let mut next = (*stack.config()).clone();
         change(&mut next);
         self.use_local_dns(Some(&next));
         stack.update(change, &list(&p["dropped"]));
+        // Asked ahead, so that the first video does not have to be told to take TCP.
+        if next.quic && !next.server.is_empty() {
+            stack.passes_quic(&next.server);
+        }
     }
 
     async fn stop_tunnel(&self) {

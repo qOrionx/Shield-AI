@@ -2,27 +2,43 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::time::{sleep, timeout, Instant as Tick};
+use tokio::time::{sleep, sleep_until, timeout, Instant as Tick};
 use xray_routing::Target;
 use xray_transport::BoxedTransportStream;
 
 use crate::net::{self, describe};
-use crate::stack::{Event, Stack};
+use crate::quic;
+use crate::stack::{Config, Event, Stack};
 
 const RACE_TIMEOUT: Duration = Duration::from_secs(12);
 const FAIL_WINDOW: Duration = Duration::from_secs(20);
 const DEMOTE_FOR: Duration = Duration::from_secs(30);
+const DEMOTE_MOVING_FOR: Duration = Duration::from_secs(8);
 const DEMOTE_AFTER: u32 = 2;
 const MAX_RACERS: usize = 3;
 const HEDGE_UNKNOWN: Duration = Duration::from_secs(2);
-const SILENCE_AFTER: Duration = Duration::from_secs(3);
-const SILENCE_PAUSE: Duration = Duration::from_secs(20);
+/// Before the speed of a server is known.
+const SILENCE_AFTER: Duration = Duration::from_millis(1500);
+const SILENCE_PAUSE: Duration = Duration::from_secs(8);
+/// Something this large that stops halfway is suspicious; small answers end by themselves all the time.
+const BULK: u64 = 64 * 1024;
+/// If nobody answers for that long, it is the network that is silent, not the server.
+const JUDGE_TIMEOUT: Duration = Duration::from_secs(3);
+/// A spare that answers proves that the network is fine; the silent server gets at least that much more.
+const JUDGE_GRACE: Duration = Duration::from_millis(300);
+const MOVING: Duration = Duration::from_millis(2500);
+pub const QUIC_ASK_AGAIN: Duration = Duration::from_secs(600);
+/// The question about a server may have been lost together with the way to it.
+const QUIC_ASK_SERVER_AGAIN: Duration = Duration::from_secs(90);
+const JUDGE_SITE: &str = "connectivitycheck.gstatic.com";
+const JUDGE_QUESTION: &[u8] =
+    b"GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\nConnection: close\r\n\r\n";
 /// A site silent for that long without a server is asked through one too.
 const DIRECT_HEDGE: Duration = Duration::from_millis(2500);
 /// Then it goes through a server at once.
@@ -37,25 +53,35 @@ pub struct Path {
     fails: u32,
     last_fail: Option<Instant>,
     demoted_until: Option<Instant>,
+    /// Since when spares have been faster than this one.
+    losing_since: Option<Tick>,
     last_ok: Option<Instant>,
+    quic: Quic,
+    quic_failures: u32,
     pulse: Option<Arc<Pulse>>,
 }
 
 pub type Paths = HashMap<String, Path>;
 
-/// Milliseconds since the core started, never zero.
-fn now_ms() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+#[derive(Default)]
+enum Quic {
+    #[default]
+    Unknown,
+    Passes,
+    Silent(Instant),
 }
 
-/// Notices a server that went silent under connections that are already open: something was sent, and for
-/// `after` nothing has come back through this server in any connection. One timer serves all of them.
+/// Notices a server that went silent under connections that are already open: something was sent, or a large answer
+/// was coming, and for `after` nothing has come back through this server in any connection. One timer serves all.
 pub struct Pulse {
-    /// When the oldest unanswered data was sent; 0 when all is answered.
+    start: Tick,
+    /// When the oldest unanswered data was sent; 0 when all is answered. All times are in milliseconds.
     waiting: AtomicU64,
+    /// When something came last, and how much has come since the last silence.
+    last: AtomicU64,
+    burst: AtomicU64,
     armed: AtomicBool,
-    after: Duration,
+    after: AtomicU64,
     pause: Duration,
     silent: Box<dyn Fn() + Send + Sync>,
 }
@@ -63,53 +89,79 @@ pub struct Pulse {
 impl Pulse {
     fn new(after: Duration, pause: Duration, silent: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
+            start: Tick::now(),
             waiting: AtomicU64::new(0),
+            last: AtomicU64::new(0),
+            burst: AtomicU64::new(0),
             armed: AtomicBool::new(false),
-            after,
+            after: AtomicU64::new(after.as_millis() as u64),
             pause,
             silent: Box::new(silent),
         })
     }
 
+    /// Never zero.
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64 + 1
+    }
+
     pub fn sent(self: &Arc<Self>) {
         if self.waiting.load(Ordering::Relaxed) == 0 {
-            let _ = self.waiting.compare_exchange(0, now_ms(), Ordering::SeqCst, Ordering::SeqCst);
+            let _ = self.waiting.compare_exchange(0, self.now(), Ordering::SeqCst, Ordering::SeqCst);
         }
+        self.arm();
+    }
+
+    pub fn got(self: &Arc<Self>, bytes: u64) {
+        self.last.store(self.now(), Ordering::Relaxed);
+        if self.waiting.load(Ordering::Relaxed) != 0 {
+            self.waiting.store(0, Ordering::SeqCst);
+        }
+        if self.burst.fetch_add(bytes, Ordering::Relaxed) + bytes >= BULK {
+            self.arm();
+        }
+    }
+
+    /// Since the last answer.
+    pub fn idle(&self) -> Duration {
+        Duration::from_millis(self.now().saturating_sub(self.last.load(Ordering::Relaxed)))
+    }
+
+    fn arm(self: &Arc<Self>) {
         if !self.armed.load(Ordering::Relaxed) && !self.armed.swap(true, Ordering::SeqCst) {
             tokio::spawn(self.clone().watch());
         }
     }
 
-    pub fn got(&self) {
-        if self.waiting.load(Ordering::Relaxed) != 0 {
-            self.waiting.store(0, Ordering::SeqCst);
+    /// Since when an answer is expected.
+    fn since(&self) -> Option<u64> {
+        match self.waiting.load(Ordering::SeqCst) {
+            0 => (self.burst.load(Ordering::SeqCst) >= BULK).then(|| self.last.load(Ordering::SeqCst)),
+            sent => Some(sent),
         }
     }
 
     async fn watch(self: Arc<Self>) {
-        let mut wait = self.after;
         loop {
-            sleep(wait).await;
-            wait = self.after;
-            let since = self.waiting.load(Ordering::SeqCst);
-            if since == 0 {
+            let after = self.after.load(Ordering::Relaxed);
+            let Some(since) = self.since() else {
                 self.armed.store(false, Ordering::SeqCst);
-                if self.waiting.load(Ordering::SeqCst) != 0 && !self.armed.swap(true, Ordering::SeqCst) {
+                if self.since().is_some() && !self.armed.swap(true, Ordering::SeqCst) {
                     continue;
                 }
                 return;
-            }
-            let silent = Duration::from_millis(now_ms().saturating_sub(since));
-            if silent < self.after {
-                wait = self.after - silent;
+            };
+            let silent = self.now().saturating_sub(since);
+            if silent < after {
+                sleep(Duration::from_millis(after - silent)).await;
                 continue;
             }
+            let asked = self.waiting.load(Ordering::SeqCst);
+            self.burst.store(0, Ordering::SeqCst);
             (self.silent)();
-            // A connection may wait for news for hours: the next check is asked for only after a pause.
             sleep(self.pause).await;
-            self.waiting.store(0, Ordering::SeqCst);
-            self.armed.store(false, Ordering::SeqCst);
-            return;
+            // A connection may wait for news for hours: it is not asked about again.
+            let _ = self.waiting.compare_exchange(asked, 0, Ordering::SeqCst, Ordering::SeqCst);
         }
     }
 }
@@ -142,15 +194,117 @@ impl Stack {
         let path = paths.entry(key.to_owned()).or_default();
         path.pulse
             .get_or_insert_with(|| {
-                let (stack, route) = (Arc::downgrade(self), format!("VPN:{key}"));
+                let (stack, key) = (Arc::downgrade(self), key.to_owned());
                 Pulse::new(SILENCE_AFTER, SILENCE_PAUSE, move || {
-                    // Only a suspicion: the application checks the server and closes its connections if it is dead.
                     if let Some(stack) = Weak::upgrade(&stack) {
-                        stack.emit(Event::about_server("tcp", route.clone(), "stall"));
+                        tokio::spawn(stack.judge(key.clone()));
                     }
                 })
             })
             .clone()
+    }
+
+    /// Silence is only a suspicion. The server and its spares are asked at the same moment; when a spare answers and
+    /// the server does not, its connections are closed and applications connect again through the spare.
+    async fn judge(self: Arc<Self>, key: String) {
+        let Some(servers) = self.servers.clone() else { return };
+        let spares: Vec<String> = self.candidates(&key, false).into_iter().filter(|k| *k != key).collect();
+        let target = crate::engine::target(JUDGE_SITE, 80, xray_routing::Network::Tcp);
+        let (start, pulse) = (Tick::now(), self.pulse_of(&key));
+        let heard = pulse.last.load(Ordering::SeqCst);
+        let question = |key: String| {
+            let (servers, target) = (&servers, &target);
+            async move {
+                let mut stream = servers.dial_tcp(&key, target, false).await?;
+                ask(&mut stream, JUDGE_QUESTION).await?;
+                Ok::<_, String>(key)
+            }
+        };
+        let own = question(key.clone());
+        let mut others: FuturesUnordered<_> = spares.into_iter().map(question).collect();
+        // A server with several ways changes them by itself first, and that breaks nothing.
+        let moving = if servers.stays(&key) { MOVING } else { Duration::ZERO };
+        let mut verdict = start + self.hedge_delay(&key) + moving;
+        let (late, end) = (sleep_until(verdict), sleep(JUDGE_TIMEOUT + moving));
+        tokio::pin!(own, late, end);
+        let (mut refused, mut spare) = (false, None);
+        while spare.is_none() || !refused && Tick::now() < verdict {
+            tokio::select! {
+                biased;
+                answer = &mut own, if !refused => match answer {
+                    Ok(_) => return self.note_ok(&key, start.elapsed()),
+                    Err(_) => refused = true,
+                },
+                Some(answer) = others.next(), if spare.is_none() => if let Ok(other) = answer {
+                    self.note_ok(&other, start.elapsed());
+                    spare = Some(other);
+                    verdict = verdict.max(Tick::now() + JUDGE_GRACE);
+                    late.as_mut().reset(verdict);
+                },
+                () = &mut late, if spare.is_some() => {}
+                () = &mut end => break,
+            }
+        }
+        if pulse.last.load(Ordering::SeqCst) != heard || self.stopped() {
+            return;
+        }
+        let route = format!("VPN:{key}");
+        let Some(spare) = spare else {
+            // Nobody answers: the application looks into it.
+            return self.emit(Event::about_server("tcp", route, "stall"));
+        };
+        {
+            let mut paths = self.paths.lock().unwrap();
+            let path = paths.entry(key.clone()).or_default();
+            path.last_fail = Some(Instant::now());
+            // One that is only late with a change of its way comes back soon.
+            let rest = if moving.is_zero() { DEMOTE_FOR } else { DEMOTE_MOVING_FOR };
+            path.demoted_until = path.last_fail.map(|now| now + rest);
+        }
+        let change = |cfg: &mut Config| {
+            if cfg.server == key {
+                cfg.server.clone_from(&spare);
+            }
+        };
+        self.update(change, std::slice::from_ref(&key));
+        let mut event = Event::about_server("tcp", route, "dead");
+        event.error = spare;
+        self.emit(event);
+    }
+
+    /// Whether QUIC passes through the server. Many of them drop it without a word, so it is asked about first; until
+    /// then applications are told to take TCP.
+    pub fn passes_quic(self: &Arc<Self>, key: &str) -> bool {
+        let mut paths = self.paths.lock().unwrap();
+        let path = paths.entry(key.to_owned()).or_default();
+        match path.quic {
+            Quic::Passes => return true,
+            Quic::Silent(at) if at.elapsed() < QUIC_ASK_SERVER_AGAIN => return false,
+            _ => path.quic = Quic::Silent(Instant::now()),
+        }
+        drop(paths);
+        let (stack, key) = (self.clone(), key.to_owned());
+        tokio::spawn(async move {
+            let Some(servers) = stack.servers.clone() else { return };
+            if quic::passes(&*servers, &key).await {
+                stack.note_quic(&key, true);
+            }
+        });
+        false
+    }
+
+    /// One site without QUIC says nothing about the server, several in a row do.
+    pub fn note_quic(&self, key: &str, passes: bool) {
+        let mut paths = self.paths.lock().unwrap();
+        let path = paths.entry(key.to_owned()).or_default();
+        if passes {
+            (path.quic, path.quic_failures) = (Quic::Passes, 0);
+            return;
+        }
+        path.quic_failures += 1;
+        if path.quic_failures >= 3 {
+            (path.quic, path.quic_failures) = (Quic::Silent(Instant::now()), 0);
+        }
     }
 
     /// Records an answer from the server; `took` is zero when only the fact matters.
@@ -159,10 +313,15 @@ impl Stack {
         let path = paths.entry(key.to_owned()).or_default();
         path.fails = 0;
         path.demoted_until = None;
+        path.losing_since = None;
         path.last_ok = Some(Instant::now());
         if !took.is_zero() {
             path.first_byte =
                 if path.first_byte.is_zero() { took } else { (path.first_byte * 7 + took) / 8 };
+            if let Some(pulse) = &path.pulse {
+                let after = path.first_byte * 2 + Duration::from_millis(500);
+                pulse.after.store(after.as_millis().clamp(1000, 2500) as u64, Ordering::Relaxed);
+            }
         }
     }
 
@@ -194,6 +353,16 @@ impl Stack {
             }
         }
         self.emit(Event::about_server(what, format!("VPN:{key}"), "timeout"));
+    }
+
+    /// A server with several ways is late for a moment while it changes them. That is not a failure yet.
+    fn is_moving(&self, key: &str) -> bool {
+        if !self.servers.as_ref().is_some_and(|servers| servers.stays(key)) {
+            return false;
+        }
+        let mut paths = self.paths.lock().unwrap();
+        let path = paths.entry(key.to_owned()).or_default();
+        path.losing_since.get_or_insert_with(Tick::now).elapsed() < MOVING
     }
 
     fn hedge_delay(&self, key: &str) -> Duration {
@@ -266,7 +435,7 @@ impl Stack {
                             self.note_ok(&opened.key, took);
                         }
                         for (j, key) in keys[..i].iter().enumerate() {
-                            if hello.is_some() || failed[j] {
+                            if failed[j] || hello.is_some() && !self.is_moving(key) {
                                 self.note_fail(key, "tcp");
                             }
                         }
@@ -390,22 +559,34 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn silence_is_reported_only_when_nothing_answers() {
-        // Real time drives the marks, paused time only the timers, hence the short intervals.
         let count = Arc::new(AtomicUsize::new(0));
         let seen = count.clone();
-        let pulse = Pulse::new(Duration::from_millis(1), Duration::from_millis(50), move || {
+        let reports = || count.load(Ordering::SeqCst);
+        let pulse = Pulse::new(Duration::from_millis(1000), Duration::from_secs(5), move || {
             seen.fetch_add(1, Ordering::SeqCst);
         });
         pulse.sent();
-        pulse.got();
-        sleep(Duration::from_millis(20)).await;
-        assert_eq!(count.load(Ordering::SeqCst), 0);
+        pulse.got(10);
+        sleep(Duration::from_secs(3)).await;
+        assert_eq!(reports(), 0);
         pulse.sent();
-        std::thread::sleep(Duration::from_millis(5));
+        sleep(Duration::from_millis(500)).await;
         pulse.sent();
-        sleep(Duration::from_millis(20)).await;
-        assert_eq!(count.load(Ordering::SeqCst), 1, "one report for all connections");
-        sleep(Duration::from_millis(60)).await;
+        sleep(Duration::from_millis(550)).await;
+        assert_eq!(reports(), 1, "one report for all connections, counted from the oldest question");
+        sleep(Duration::from_secs(6)).await;
         assert!(!pulse.armed.load(Ordering::SeqCst), "an idle phone is not woken up");
+        assert_eq!(reports(), 1);
+
+        // A large answer that stops halfway, though nothing was sent.
+        for _ in 0..20 {
+            pulse.got(16 * 1024);
+            sleep(Duration::from_millis(900)).await;
+        }
+        assert_eq!(reports(), 1);
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(reports(), 2);
+        sleep(Duration::from_secs(6)).await;
+        assert!(!pulse.armed.load(Ordering::SeqCst));
     }
 }

@@ -91,7 +91,7 @@ enum Mood {
 
 #[derive(Default)]
 struct Fake {
-    moods: Mutex<HashMap<String, Mood>>,
+    moods: Arc<Mutex<HashMap<String, Mood>>>,
     dials: AtomicUsize,
     links: AtomicUsize,
     questions: AtomicUsize,
@@ -117,6 +117,10 @@ impl Fake {
 
 #[async_trait::async_trait]
 impl Servers for Fake {
+    fn stays(&self, key: &str) -> bool {
+        key.starts_with("steady")
+    }
+
     fn has(&self, key: &str) -> bool {
         self.moods.lock().unwrap().contains_key(key)
     }
@@ -129,15 +133,19 @@ impl Servers for Fake {
             return Err("connection refused".to_owned());
         }
         let (near, mut far) = tokio::io::duplex(64 * 1024);
-        let key = key.to_owned();
+        let (key, moods) = (key.to_owned(), self.moods.clone());
         tokio::spawn(async move {
             let mut buf = vec![0; 32 * 1024];
             let mut greeted = false;
             while let Ok(n @ 1..) = far.read(&mut buf).await {
-                match mood {
+                // It may fall silent under connections that are already open.
+                let pause = match moods.lock().unwrap().get(&key).copied().unwrap_or(mood) {
                     Mood::Silent => continue,
-                    Mood::Slow(ms) if !greeted => sleep(Duration::from_millis(ms)).await,
-                    _ => {}
+                    Mood::Slow(ms) if !greeted => Some(ms),
+                    _ => None,
+                };
+                if let Some(ms) = pause {
+                    sleep(Duration::from_millis(ms)).await;
                 }
                 if !greeted {
                     greeted = true;
@@ -160,12 +168,14 @@ impl Servers for Fake {
             return Err("connection refused".to_owned());
         }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        Ok(Arc::new(FakeLink { mood, dns: target.port == 53, tx, rx: AsyncMutex::new(rx), seen: AtomicUsize::new(0) }))
+        let (key, moods) = (key.to_owned(), self.moods.clone());
+        Ok(Arc::new(FakeLink { key, moods, dns: target.port == 53, tx, rx: AsyncMutex::new(rx), seen: AtomicUsize::new(0) }))
     }
 }
 
 struct FakeLink {
-    mood: Mood,
+    key: String,
+    moods: Arc<Mutex<HashMap<String, Mood>>>,
     dns: bool,
     tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     rx: AsyncMutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
@@ -184,8 +194,14 @@ fn dns_answer(query: &[u8]) -> Vec<u8> {
 impl Datagrams for FakeLink {
     async fn send(&self, payload: &[u8]) -> bool {
         let seen = self.seen.fetch_add(1, Ordering::SeqCst);
-        if self.mood == Mood::Silent || self.mood == Mood::Lossy && seen % 2 == 0 {
+        let mood = self.moods.lock().unwrap().get(&self.key).copied().unwrap_or(Mood::Silent);
+        if mood == Mood::Silent || mood == Mood::Lossy && seen % 2 == 0 {
             return true;
+        }
+        if payload.get(1..5) == Some(&[0x1A, 0x2A, 0x3A, 0x4A]) {
+            let mut versions = payload[..30].to_vec();
+            versions[1..5].fill(0);
+            return self.tx.send(versions).is_ok();
         }
         self.tx.send(if self.dns { dns_answer(payload) } else { payload.to_vec() }).is_ok()
     }
@@ -261,6 +277,28 @@ async fn a_silent_server_is_replaced_before_the_application_notices() {
     assert!(start.elapsed() < Duration::from_millis(100));
     drop(opened);
     assert!(reports("v-a.silent").await.contains(&("VPN:b".into(), "ok".into())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_changes_its_way_is_not_set_aside() {
+    let servers = Fake::new(&[("steady", Mood::Silent), ("b", Mood::Good)]);
+    let stack = stack(config("steady", &["b"]), &servers);
+    let raw = hello("v-steady.moving");
+    let mut opened = tokio::join!(open(&stack, https(), &raw), open(&stack, https(), &raw), open(&stack, https(), &raw));
+    for opened in [&mut opened.0, &mut opened.1, &mut opened.2] {
+        assert_eq!(who(opened).await, "b", "nobody waits for the change");
+    }
+    servers.set("steady", Mood::Good);
+    assert_eq!(who(&mut open(&stack, https(), &raw).await).await, "steady");
+
+    // One that is silent for long is avoided like any other.
+    servers.set("steady", Mood::Silent);
+    for _ in 0..5 {
+        assert_eq!(who(&mut open(&stack, https(), &raw).await).await, "b");
+    }
+    let start = Tick::now();
+    assert_eq!(who(&mut open(&stack, https(), &raw).await).await, "b");
+    assert!(start.elapsed() < Duration::from_millis(100), "{:?}", start.elapsed());
 }
 
 #[tokio::test(start_paused = true)]
@@ -379,6 +417,62 @@ async fn an_unreachable_site_goes_through_a_server() {
     assert_eq!(servers.dials.load(Ordering::SeqCst), dials);
 }
 
+/// Sends something large and takes the whole answer.
+async fn exchange(opened: &mut Option<HostTcp>) {
+    let stream = &mut opened.as_mut().unwrap().stream;
+    let mut answer = vec![0; 32 * 1024];
+    for _ in 0..4 {
+        stream.write_all(&answer.clone()).await.unwrap();
+        stream.read_exact(&mut answer).await.unwrap();
+    }
+}
+
+async fn closed(opened: &Option<HostTcp>, within: Duration) -> Option<Duration> {
+    let (start, mut close) = (Tick::now(), opened.as_ref().unwrap().close.clone());
+    let closed = timeout(within, close.wait_for(|closed| *closed)).await.is_ok_and(|closed| closed.is_ok());
+    closed.then(|| start.elapsed())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_dies_halfway_does_not_hold_its_connections() {
+    let servers = Fake::new(&[("a", Mood::Good), ("b", Mood::Good)]);
+    let stack = stack(config("a", &["b"]), &servers);
+    let mut opened = open(&stack, https(), &hello("v-a.halfway")).await;
+    assert_eq!(who(&mut opened).await, "a");
+    exchange(&mut opened).await;
+    // Nothing was sent after the last answer: only the download itself has stopped.
+    servers.set("a", Mood::Silent);
+    let took = closed(&opened, Duration::from_secs(10)).await.expect("the application is told");
+    assert!(took < Duration::from_millis(2600), "{took:?}");
+    assert_eq!(stack.config().server, "b");
+    // Rules still name the old server, but nobody waits for it.
+    let start = Tick::now();
+    assert_eq!(who(&mut open(&stack, https(), &hello("v-a.halfway")).await).await, "b");
+    assert!(start.elapsed() < Duration::from_millis(50));
+    sleep(Duration::from_secs(4)).await;
+    let told = |r: &serde_json::Value| r["route"] == "VPN:a" && r["outcome"] == "dead" && r["error"] == "b";
+    assert!(REPORTS.lock().unwrap().iter().any(told));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_download_and_a_silent_network_are_not_blamed_on_the_server() {
+    let servers = Fake::new(&[("a", Mood::Good), ("b", Mood::Good)]);
+    let stack = stack(config("a", &["b"]), &servers);
+    let mut opened = open(&stack, https(), &hello("v-a.finished")).await;
+    who(&mut opened).await;
+    exchange(&mut opened).await;
+    assert_eq!(closed(&opened, Duration::from_secs(30)).await, None);
+    let questions = servers.dials.load(Ordering::SeqCst);
+    assert!(questions <= 4, "one check for one download, not {questions}");
+
+    exchange(&mut opened).await;
+    for key in ["a", "b"] {
+        servers.set(key, Mood::Silent);
+    }
+    assert_eq!(closed(&opened, Duration::from_secs(20)).await, None);
+    assert_eq!(stack.config().server, "a");
+}
+
 #[tokio::test]
 async fn a_site_refused_directly_and_silent_servers() {
     let servers = Fake::new(&[("a", Mood::Refuses)]);
@@ -495,6 +589,55 @@ async fn calls_go_through_a_server_and_quic_moves_to_tcp() {
         let (_up, quic, _down, _stop) = HostUdpFlow::detached(flow(([203, 0, 113, 7], 443).into()));
         assert_eq!(Host(stack.clone()).serve_udp(quic).await, UdpServed::Unreachable);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn quic_goes_on_through_another_server() {
+    let servers = Fake::new(&[("a", Mood::Good), ("b", Mood::Good)]);
+    let mut cfg = config("a", &["b"]);
+    cfg.quic = true;
+    let stack = stack(cfg, &servers);
+    let site: SocketAddr = ([203, 0, 113, 8], 443).into();
+    stack.remember(site.ip(), "v-a.video");
+    let from = |port: u16| FlowAddresses { source: ([10, 111, 0, 1], port).into(), destination: site };
+    let serve = |port: u16, first: u8| {
+        let (up, quic, down, stop) = HostUdpFlow::detached(from(port));
+        up.try_send(vec![first; 1200].into()).unwrap();
+        let host = Host(stack.clone());
+        (up, down, stop, tokio::spawn(async move { host.serve_udp(quic).await }))
+    };
+    // Nobody knows yet whether it passes here: while the server is asked, the application takes TCP.
+    assert_eq!(serve(1, 0xC0).3.await.unwrap(), UdpServed::Unreachable);
+    sleep(Duration::from_millis(100)).await;
+    stack.note_quic("b", true);
+    // The speed of the server is known from sites opened before.
+    who(&mut open(&stack, https(), &hello("v-a.known")).await).await;
+    let (up, mut down, _stop, serving) = serve(2, 0xC0);
+    for _ in 0..100 {
+        assert_eq!(down.recv().await.unwrap().len(), 1200);
+        up.send(vec![0x40; 1200].into()).await.unwrap();
+    }
+    servers.set("a", Mood::Silent);
+    let start = Tick::now();
+    while !serving.is_finished() {
+        let _ = up.send(vec![0x40; 1200].into()).await;
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(serving.await.unwrap(), UdpServed::Done);
+    assert!(start.elapsed() < Duration::from_millis(2600), "{:?}", start.elapsed());
+    // The next packet of the same connection comes to the site from the spare.
+    let (_up, mut down, _stop, _serving) = serve(2, 0x40);
+    assert_eq!(down.recv().await.unwrap().len(), 1200);
+    // A site that does not recognise it: the application is told instead of waiting.
+    servers.set("b", Mood::Silent);
+    let start = Tick::now();
+    assert_eq!(serve(3, 0x40).3.await.unwrap(), UdpServed::Unreachable);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    // And one that never answered a new connection is not offered QUIC again.
+    for port in 4..7 {
+        assert_eq!(serve(port, 0xC0).3.await.unwrap(), UdpServed::Unreachable);
+    }
+    assert!(stack.passes_quic("b"), "one site is not a reason to give up on the server");
 }
 
 // ---- Other devices ----
@@ -702,4 +845,284 @@ async fn e2e() {
     let mut lines = futures_util::future::join_all(checks).await;
     lines.sort();
     println!("{}", lines.join("\n"));
+}
+
+/// Servers of subscriptions: every address with Hysteria is an exit, the first working others are entries.
+async fn exits_and_entries(servers: &[serde_json::Value]) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let mut seen = std::collections::HashSet::new();
+    let (mut exits, mut ways) = (Vec::new(), Vec::new());
+    for server in servers {
+        let outbound: serde_json::Value = serde_json::from_str(server["outboundJson"].as_str().unwrap()).unwrap();
+        let settings = &outbound["settings"];
+        let host = settings["address"].as_str().or(settings["vnext"][0]["address"].as_str()).unwrap_or_default().to_owned();
+        if host.is_empty() || !seen.insert(host) {
+            continue;
+        }
+        match outbound["protocol"].as_str().unwrap() {
+            "hysteria" | "hysteria2" => exits.push(outbound),
+            "vless" | "trojan" => ways.push(outbound),
+            _ => {}
+        }
+    }
+    println!("exits {}, possible entries {}", exits.len(), ways.len());
+    let engine = Arc::new(Engine::new(Arc::new(Resolver::default())).unwrap());
+    let mut checks: futures_util::stream::FuturesUnordered<_> = ways.into_iter().enumerate().map(|(n, way)| {
+        let engine = engine.clone();
+        async move {
+            sleep(Duration::from_millis(60 * n as u64)).await;
+            let key = format!("w{n}");
+            engine.upsert(&key, &way).ok()?;
+            let target = crate::engine::target("8.8.8.8", 53, xray_routing::Network::Udp);
+            let asked = async {
+                let link = engine.open_udp(&key, &target).await.ok()?;
+                link.send(&sniff::dns_query("example.com", 1)?).await;
+                link.recv().await
+            };
+            let works = timeout(Duration::from_secs(5), asked).await.ok().flatten().is_some();
+            engine.remove(&key);
+            works.then_some(way)
+        }
+    }).collect();
+    let mut entries = Vec::new();
+    while let Some(way) = futures_util::StreamExt::next(&mut checks).await {
+        entries.extend(way);
+        if entries.len() == 3 {
+            break;
+        }
+    }
+    println!("entries that work: {}", entries.len());
+    (exits, entries)
+}
+
+/// `ANCHOR=-` or a file with {"exits": [..], "entries": [..], "host", "path"}: a download through each exit goes on while
+/// the entry in front of it is replaced. Prints numbers only.
+#[tokio::test(flavor = "multi_thread")]
+async fn anchor() {
+    let Ok(path) = std::env::var("ANCHOR") else { return };
+    let text = if path == "-" { std::io::read_to_string(std::io::stdin()).unwrap() } else { std::fs::read_to_string(&path).unwrap() };
+    let mut all: serde_json::Value = serde_json::from_str(&text).unwrap();
+    if let Some(servers) = all.as_array() {
+        let (mut exits, entries) = exits_and_entries(servers).await;
+        exits.truncate(std::env::var("EXITS").ok().and_then(|v| v.parse().ok()).unwrap_or(40));
+        all = serde_json::json!({"exits": exits, "entries": entries, "host": "speed.cloudflare.com", "path": "/__down?bytes=90000000"});
+    }
+    let entries = Arc::new(all["entries"].as_array().unwrap().clone());
+    let (host, path) = (all["host"].as_str().unwrap().to_owned(), all["path"].as_str().unwrap().to_owned());
+    let mut jobs = tokio::task::JoinSet::new();
+    let turns = Arc::new(tokio::sync::Semaphore::new(6));
+    for (n, exit) in all["exits"].as_array().unwrap().iter().cloned().enumerate() {
+        let (entries, host, path, turns) = (entries.clone(), host.clone(), path.clone(), turns.clone());
+        jobs.spawn(async move {
+            let _turn = turns.acquire().await;
+            let engine = Arc::new(Engine::new(Arc::new(Resolver::default())).unwrap());
+            // Every entry is a way, and the one in use is taken away again and again.
+            let ways = |from: usize| -> serde_json::Value {
+                let ways = entries.iter().enumerate().skip(from);
+                ways.map(|(n, entry)| serde_json::json!({"key": format!("e{n}"), "outbound": entry})).collect()
+            };
+            let mut outbound = exit;
+            outbound["ways"] = ways(0);
+            if let Err(error) = engine.upsert("k", &outbound) {
+                return format!("{n}: not loaded {error}");
+            }
+            let target = crate::engine::target(&host, 80, xray_routing::Network::Tcp);
+            let run = async {
+                let start = Instant::now();
+                let mut stream = engine.dial_tcp("k", &target, false).await.map_err(|_| "no dial".to_owned())?;
+                let ask = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+                stream.write_all(ask.as_bytes()).await.map_err(|e| e.to_string())?;
+                stream.flush().await.map_err(|e| e.to_string())?;
+                let mut buf = vec![0; 65536];
+                let (mut bytes, mut at_switch, mut switched, mut gap, mut last) = (0, 0, 0, Duration::ZERO, Instant::now());
+                let first = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
+                let first_ms = start.elapsed().as_millis();
+                bytes += first;
+                while start.elapsed() < Duration::from_secs(14) {
+                    if switched < entries.len() - 1 && start.elapsed() > Duration::from_secs(4 + 4 * switched as u64) {
+                        switched += 1;
+                        at_switch = bytes;
+                        let mut outbound = outbound.clone();
+                        outbound["ways"] = ways(switched);
+                        assert!(engine.lead("k", &outbound)?);
+                        last = Instant::now();
+                    }
+                    match timeout(Duration::from_secs(6), stream.read(&mut buf)).await {
+                        Ok(Ok(0)) => return Ok(format!("ended early, {bytes} bytes, switches {switched}")),
+                        Ok(Ok(more)) => {
+                            if switched > 0 {
+                                gap = gap.max(last.elapsed());
+                            }
+                            last = Instant::now();
+                            bytes += more;
+                        }
+                        Ok(Err(error)) => return Err(format!("broken after {bytes}: {}", error.kind())),
+                        Err(_) => return Err(format!("STOPPED after switch {switched}: {} bytes before it, {} after", at_switch, bytes - at_switch)),
+                    }
+                }
+                Ok::<_, String>(format!("SURVIVED switches {switched}, first byte {first_ms} ms, {} KB before the last, {} KB after, longest pause {} ms", at_switch / 1024, (bytes - at_switch) / 1024, gap.as_millis()))
+            };
+            format!("{n}: {}", timeout(Duration::from_secs(25), run).await.unwrap_or(Err("timeout".into())).unwrap_or_else(|e| e))
+        });
+    }
+    while let Some(line) = jobs.join_next().await {
+        println!("{}", line.unwrap());
+    }
+}
+
+/// `WAYS=-`: which servers of the subscriptions open directly, and whether they pass datagrams. Prints numbers only.
+#[tokio::test(flavor = "multi_thread")]
+async fn ways() {
+    if std::env::var("WAYS").is_err() {
+        return;
+    }
+    let all: Vec<serde_json::Value> = serde_json::from_str(&std::io::read_to_string(std::io::stdin()).unwrap()).unwrap();
+    let engine = Arc::new(Engine::new(Arc::new(Resolver::default())).unwrap());
+    async fn check(engine: &Arc<Engine>, key: &str, outbound: &serde_json::Value) -> (i64, i64) {
+        if engine.upsert(key, outbound).is_err() {
+            return (-2, -2);
+        }
+        let start = Instant::now();
+        let tcp = async {
+            let target = crate::engine::target("www.google.com", 80, xray_routing::Network::Tcp);
+            let mut stream = engine.dial_tcp(key, &target, true).await.ok()?;
+            stream.write_all(b"GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nConnection: close\r\n\r\n").await.ok()?;
+            stream.flush().await.ok()?;
+            let mut buf = [0; 64];
+            stream.read(&mut buf).await.ok().filter(|n| *n > 0)?;
+            Some(start.elapsed().as_millis() as i64)
+        };
+        let tcp = timeout(Duration::from_secs(6), tcp).await.ok().flatten().unwrap_or(-1);
+        let start = Instant::now();
+        let udp = async {
+            let link = engine.open_udp(key, &crate::engine::target("8.8.8.8", 53, xray_routing::Network::Udp)).await.ok()?;
+            link.send(&sniff::dns_query("example.com", 1)?).await;
+            link.recv().await?;
+            Some(start.elapsed().as_millis() as i64)
+        };
+        let udp = if tcp < 0 { -1 } else { timeout(Duration::from_secs(4), udp).await.ok().flatten().unwrap_or(-1) };
+        engine.remove(key);
+        (tcp, udp)
+    }
+    let mut hosts: Vec<String> = Vec::new();
+    let mut points: Vec<(usize, usize, serde_json::Value, bool)> = Vec::new();
+    let mut taken: HashMap<(usize, u64, String), usize> = HashMap::new();
+    for (n, server) in all.iter().enumerate() {
+        let outbound: serde_json::Value = serde_json::from_str(server["outboundJson"].as_str().unwrap()).unwrap();
+        if !matches!(outbound["protocol"].as_str(), Some("vless" | "trojan" | "vmess")) {
+            continue;
+        }
+        let at = if outbound["settings"]["address"].is_string() { &outbound["settings"] } else { &outbound["settings"]["vnext"][0] };
+        let host = at["address"].as_str().unwrap_or_default().to_owned();
+        let number = hosts.iter().position(|h| *h == host).unwrap_or_else(|| {
+            hosts.push(host);
+            hosts.len() - 1
+        });
+        let stream = &outbound["streamSettings"];
+        let kind = format!("{} {} {}", at["port"], stream["network"].as_str().unwrap_or(""), stream["security"].as_str().unwrap_or(""));
+        let times = taken.entry((number, at["port"].as_u64().unwrap_or(0), kind.clone())).or_default();
+        *times += 1;
+        if *times > 2 {
+            continue;
+        }
+        let label = server["label"].as_str().unwrap_or_default();
+        let russian = label.contains("\u{1F1F7}\u{1F1FA}") || label.contains("\u{1F1E7}\u{1F1FE}");
+        points.push((n, number, outbound, russian));
+    }
+    println!("points {}", points.len());
+    let turns = Arc::new(tokio::sync::Semaphore::new(24));
+    let mut jobs = tokio::task::JoinSet::new();
+    for (n, host, outbound, russian) in points.clone() {
+        let (engine, turns) = (engine.clone(), turns.clone());
+        jobs.spawn(async move {
+            let _turn = turns.acquire().await;
+            let (tcp, udp) = check(&engine, &format!("k{n}"), &outbound).await;
+            (n, host, tcp, udp, russian, outbound)
+        });
+    }
+    let mut open = Vec::new();
+    while let Some(done) = jobs.join_next().await {
+        let (n, host, tcp, udp, russian, outbound) = done.unwrap();
+        if tcp > 0 {
+            println!("open server {n} host {host} russian {russian} tcp {tcp} ms udp {udp} ms");
+            open.push((host, udp, outbound));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (host, udp, entry) in open {
+        if udp > 0 || !seen.insert(host) {
+            continue;
+        }
+        let mut jobs = tokio::task::JoinSet::new();
+        let mut from = std::collections::HashSet::new();
+        for (n, other, outbound, russian) in points.clone() {
+            if russian || other == host || !from.insert(other) || from.len() > 24 {
+                continue;
+            }
+            let (engine, mut outbound, entry) = (engine.clone(), outbound, entry.clone());
+            jobs.spawn(async move {
+                outbound["via"] = entry;
+                check(&engine, &format!("v{n}"), &outbound).await
+            });
+        }
+        let results = jobs.join_all().await;
+        let good: Vec<_> = results.iter().filter(|(tcp, udp)| *tcp > 0 && *udp > 0).collect();
+        println!("behind host {host}: tried {}, tcp {}, tcp and udp {}, best {:?}", results.len(), results.iter().filter(|r| r.0 > 0).count(), good.len(), good.iter().min());
+    }
+}
+
+/// `QUIC=-`: through which exits of the subscriptions QUIC works. Prints numbers only.
+#[tokio::test(flavor = "multi_thread")]
+async fn quic_exits() {
+    if std::env::var("QUIC").is_err() {
+        return;
+    }
+    let all: Vec<serde_json::Value> = serde_json::from_str(&std::io::read_to_string(std::io::stdin()).unwrap()).unwrap();
+    let (exits, entries) = exits_and_entries(&all).await;
+    let engine = Arc::new(Engine::new(Arc::new(Resolver::default())).unwrap());
+    let ways: serde_json::Value =
+        entries.iter().enumerate().map(|(n, entry)| serde_json::json!({"key": format!("e{n}"), "outbound": entry})).collect();
+    let turns = Arc::new(tokio::sync::Semaphore::new(8));
+    let mut jobs = tokio::task::JoinSet::new();
+    for (n, mut outbound) in exits.into_iter().enumerate() {
+        outbound["ways"] = ways.clone();
+        let (engine, turns) = (engine.clone(), turns.clone());
+        jobs.spawn(async move {
+            let _turn = turns.acquire().await;
+            let key = format!("x{n}");
+            if engine.upsert(&key, &outbound).is_err() {
+                return format!("{n}: not loaded");
+            }
+            let mut line = format!("{n}:");
+            let start = Instant::now();
+            for site in ["www.google.com", "www.instagram.com"] {
+                // By name the exit looks the address up itself, by address it is the one an application would use.
+                let address = async {
+                    let link = engine.open_udp(&key, &crate::engine::target("8.8.8.8", 53, xray_routing::Network::Udp)).await.ok()?;
+                    link.send(&sniff::dns_query(site, 1)?).await;
+                    let reply = link.recv().await?;
+                    sniff::dns_addresses(&reply).into_iter().next()
+                };
+                let address = timeout(Duration::from_secs(6), address).await.ok().flatten();
+                let by_address = address.map(|ip| Target::new(xray_routing::TargetAddr::Ip(ip), 443, xray_routing::Network::Udp));
+                for target in [Some(crate::engine::target(site, 443, xray_routing::Network::Udp)), by_address] {
+                    let sizes = async {
+                        let link = engine.open_udp(&key, &target?).await.ok()?;
+                        link.send(&crate::quic::greeting(site)?).await;
+                        let mut sizes = Vec::new();
+                        while let Ok(Some(answer)) = timeout(Duration::from_millis(1200), link.recv()).await {
+                            sizes.push(answer.len());
+                        }
+                        Some(sizes.len())
+                    };
+                    line += &format!(" {:?}", timeout(Duration::from_secs(8), sizes).await.ok().flatten().unwrap_or_default());
+                }
+                line += " |";
+            }
+            engine.remove(&key);
+            format!("{line} {} ms", start.elapsed().as_millis())
+        });
+    }
+    while let Some(line) = jobs.join_next().await {
+        println!("{}", line.unwrap());
+    }
 }
