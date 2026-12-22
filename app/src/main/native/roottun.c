@@ -31,7 +31,10 @@
 #include <unistd.h>
 
 #define PREF 5000 // before every rule of Android except "local"
-#define PREFS 5
+#define LOCAL (PREF + 3) // addresses of the home network stay outside
+#define APPS (PREF + 4)  // and the next one: two generations take turns
+#define PAST (PREF + 6)  // where LOCAL jumps to
+#define PREFS 7
 #define DNS_UID 1051
 #define APP_FIRST 10000
 #define APP_LAST 19999
@@ -60,7 +63,7 @@ static void attr(struct nlmsghdr *n, int type, const void *data, int len) {
     n->nlmsg_len = NLMSG_ALIGN(n->nlmsg_len) + RTA_ALIGN(r->rta_len);
 }
 
-struct rule { int pref, action, uid_first, uid_last, proto, port; const char *oif; };
+struct rule { int pref, action, uid_first, uid_last, proto, port; const char *oif, *dst; int dst_len; };
 
 // Adds or deletes one rule; returns 0 or the error of the kernel.
 static int rule(int cmd, int family, const struct rule *r) {
@@ -74,6 +77,13 @@ static int rule(int cmd, int family, const struct rule *r) {
     __u32 pref = r->pref, table = table_id;
     attr(&q.n, FRA_PRIORITY, &pref, 4);
     if (r->action == FR_ACT_TO_TBL) attr(&q.n, FRA_TABLE, &table, 4);
+    if (r->action == FR_ACT_GOTO) { __u32 target = PAST; attr(&q.n, FRA_GOTO, &target, 4); }
+    if (r->dst) {
+        unsigned char a[16];
+        if (inet_pton(family, r->dst, a) != 1) return EINVAL;
+        q.h.dst_len = r->dst_len;
+        attr(&q.n, FRA_DST, a, family == AF_INET ? 4 : 16);
+    }
     if (r->oif) attr(&q.n, FRA_OIFNAME, r->oif, strlen(r->oif) + 1);
     if (r->uid_last) {
         struct fib_rule_uid_range u = {r->uid_first, r->uid_last};
@@ -96,7 +106,8 @@ static int rule(int cmd, int family, const struct rule *r) {
 }
 
 static int add(const struct rule *r) {
-    int e4 = rule(RTM_NEWRULE, AF_INET, r), e6 = rule(RTM_NEWRULE, AF_INET6, r);
+    int v6 = r->dst && strchr(r->dst, ':'), v4 = r->dst && !v6;
+    int e4 = v6 ? 0 : rule(RTM_NEWRULE, AF_INET, r), e6 = v4 ? 0 : rule(RTM_NEWRULE, AF_INET6, r);
     if (e4 == EEXIST) e4 = 0;
     if (e6 && e6 != EEXIST && e6 != EAFNOSUPPORT) return e6;
     return e4;
@@ -127,7 +138,7 @@ static int route_apps(char *list) {
     }
     qsort(skip, n, sizeof *skip, by_value);
     int next = 1 - generation, err = 0, from = APP_FIRST;
-    struct rule r = {.pref = PREF + 3 + next, .action = FR_ACT_TO_TBL};
+    struct rule r = {.pref = APPS + next, .action = FR_ACT_TO_TBL};
     for (int i = 0; i <= n && !err; i++) {
         int to = i < n ? skip[i] - 1 : APP_LAST;
         if (from <= to) { r.uid_first = from; r.uid_last = to; err = add(&r); }
@@ -136,7 +147,7 @@ static int route_apps(char *list) {
     r.uid_first = r.uid_last = SHELL_UID;
     if (!err) err = add(&r);
     // The new set works before the old one goes away, so nothing slips past in between.
-    drop(PREF + 3 + (err ? next : generation));
+    drop(APPS + (err ? next : generation));
     if (!err) generation = next;
     return err;
 }
@@ -155,6 +166,18 @@ static int start(void) {
     for (size_t i = 0; i < sizeof rules / sizeof *rules; i++) {
         int e = add(&rules[i]);
         if (e) return e;
+    }
+    // Printers, TVs, routers and other devices nearby are reached directly, as if there were no VPN: through the
+    // interface they could neither be found nor open a connection to the phone. Names are already handled above.
+    static const struct { const char *dst; int len; } local[] = {
+        {"192.168.0.0", 16}, {"10.0.0.0", 8}, {"172.16.0.0", 12}, {"169.254.0.0", 16}, {"224.0.0.0", 4}, {"255.255.255.255", 32},
+        {"fe80::", 10}, {"fc00::", 7}, {"ff00::", 8},
+    };
+    const struct rule past = {.pref = PAST, .action = FR_ACT_NOP};
+    int nearby = add(&past) == 0; // a kernel without such rules only loses the shortcut
+    for (size_t i = 0; nearby && i < sizeof local / sizeof *local; i++) {
+        const struct rule r = {.pref = LOCAL, .action = FR_ACT_GOTO, .dst = local[i].dst, .dst_len = local[i].len};
+        add(&r);
     }
     return route_apps(NULL);
 }
