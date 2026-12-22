@@ -182,7 +182,7 @@ class RoutePlanner(
         pkg: String, servers: List<ServerEntry>, whitelist: Boolean,
         preferGeminiTag: Boolean = false, dropQuic: Boolean = false, nowMs: Long
     ): RouteDecision {
-        val id = "$pkg|$whitelist|$preferGeminiTag"
+        val id = "$pkg|$whitelist|$preferGeminiTag|${scoreMatrix.chosen}|${scoreMatrix.steady}"
         val version = scoreMatrix.version
         val known = picks[id]?.takeIf { it.servers === servers && it.version == version && nowMs - it.atMs in 0..5_000L }
         val key = if (known != null) known.key else {

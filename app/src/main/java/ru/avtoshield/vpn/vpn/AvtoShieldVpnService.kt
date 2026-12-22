@@ -78,9 +78,18 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
     private val connectivityManager: ConnectivityManager
         get() = getSystemService(ConnectivityManager::class.java)
 
+    /** With the screen off nothing is kept alive for its own sake. */
+    private val screen = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context, intent: Intent) {
+            app.brain.setAwake(intent.action == Intent.ACTION_SCREEN_ON)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        app.brain.setAwake(getSystemService(android.os.PowerManager::class.java).isInteractive)
+        registerReceiver(screen, android.content.IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) })
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -154,7 +163,8 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
             tunFd = pfd.fd, mtu = TUN_MTU, localDns = netInfo.dns ?: cfg.localDns,
             remoteDns = cfg.remoteDns, networkId = netInfo.id, mode = app.brain.networkMode.value,
             defaultVpnKey = app.brain.prepareDefaultServer(), splitDns = cfg.splitDnsEnabled,
-            hasIpv6 = netInfo.hasGlobalIpv6, rootMode = root != null, ownHosts = app.brain.ownHosts()
+            hasIpv6 = netInfo.hasGlobalIpv6, rootMode = root != null, ownHosts = app.brain.ownHosts(),
+            quic = cfg.quicEnabled
         ).getOrThrow()
         root?.start()
         if (destroyed) return
@@ -238,6 +248,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
 
     override fun onDestroy() {
         destroyed = true
+        runCatching { unregisterReceiver(screen) }
         scope.launch(serial) {
             if (tunInterface != null) shutdown()
             scope.cancel()

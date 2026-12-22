@@ -123,6 +123,18 @@ class GoCoreNative : ProxyEngineBackend {
         exec("stop_engine")
     }
 
+    override fun leadServer(key: String, outboundJson: String): Boolean {
+        val outbound = runCatching { json.parseToJsonElement(outboundJson) }.getOrNull() ?: return false
+        val data = exec("lead_server", buildJsonObject { put("key", key); put("outbound", outbound) }).getOrNull()
+        return data?.jsonObject?.get("led")?.jsonPrimitive?.booleanOrNull == true
+    }
+
+    override fun wayOf(key: String): String? =
+        exec("way", buildJsonObject { put("key", key) }).getOrNull()?.jsonObject?.get("way")?.jsonPrimitive?.contentOrNull
+
+    override fun passesQuic(key: String): Boolean =
+        exec("quic_passes", buildJsonObject { put("key", key) }).getOrNull()?.jsonObject?.get("passes")?.jsonPrimitive?.booleanOrNull == true
+
     override fun upsertServer(key: String, outboundJson: String): Result<Unit> {
         val obElem = try {
             json.parseToJsonElement(outboundJson)
@@ -159,7 +171,8 @@ class GoCoreNative : ProxyEngineBackend {
         splitDns: Boolean,
         hasIpv6: Boolean,
         rootMode: Boolean,
-        ownHosts: List<String>
+        ownHosts: List<String>,
+        quic: Boolean
     ): Result<Unit> {
         val payload = buildJsonObject {
             put("tunFd", tunFd)
@@ -173,6 +186,7 @@ class GoCoreNative : ProxyEngineBackend {
             put("hasIpv6", hasIpv6)
             put("rootMode", rootMode)
             put("ownHosts", json.encodeToJsonElement(ownHosts))
+            put("quic", quic)
         }
         return exec("start_tun", payload).map { }
     }
@@ -187,7 +201,10 @@ class GoCoreNative : ProxyEngineBackend {
         hasIpv6: Boolean?,
         standby: List<String>,
         dropped: List<String>,
-        ownHosts: List<String>
+        ownHosts: List<String>,
+        quic: Boolean,
+        quiet: String,
+        awake: Boolean
     ) {
         val payload = buildJsonObject {
             put("splitDns", splitDns)
@@ -200,6 +217,9 @@ class GoCoreNative : ProxyEngineBackend {
             put("standby", json.encodeToJsonElement(standby))
             put("dropped", json.encodeToJsonElement(dropped))
             put("ownHosts", json.encodeToJsonElement(ownHosts))
+            put("quic", quic)
+            put("quiet", quiet)
+            put("awake", awake)
         }
         exec("update_tun", payload)
     }

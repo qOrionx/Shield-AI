@@ -5,7 +5,7 @@ data class SharedText(val subscriptions: List<String>, val servers: String, val 
     val empty get() = subscriptions.isEmpty() && serverCount == 0
 
     companion object {
-        private val server = Regex("""(?:vless|vmess|trojan|ss|hysteria2|hy2)://\S+""", RegexOption.IGNORE_CASE)
+        private val server = Regex("""(?:vless|vmess|trojan|ss|hysteria2|hy2|wireguard|wg|socks5?)://\S+""", RegexOption.IGNORE_CASE)
         private val web = Regex("""https?://[^\s<>"'«»`]+""", RegexOption.IGNORE_CASE)
 
         fun find(text: String): SharedText {

@@ -17,6 +17,15 @@ interface ProxyEngineBackend {
     fun startEngine(): Result<Unit>
     fun stopEngine()
     fun upsertServer(key: String, outboundJson: String): Result<Unit>
+
+    /** Changes the ways to a loaded server under its open connections; false when it has to be loaded again. */
+    fun leadServer(key: String, outboundJson: String): Boolean = false
+
+    /** The server through which this one is reached by now, empty - directly, null - it has no choice of ways. */
+    fun wayOf(key: String): String? = null
+
+    /** Whether sites answer over QUIC through this server. Takes up to several seconds. */
+    fun passesQuic(key: String): Boolean = false
     fun removeServer(key: String)
     fun loadedServers(): List<String>
 
@@ -31,7 +40,8 @@ interface ProxyEngineBackend {
         splitDns: Boolean,
         hasIpv6: Boolean = false,
         rootMode: Boolean = false,
-        ownHosts: List<String> = emptyList()
+        ownHosts: List<String> = emptyList(),
+        quic: Boolean = true
     ): Result<Unit>
 
     fun updateTun(
@@ -44,7 +54,10 @@ interface ProxyEngineBackend {
         hasIpv6: Boolean? = null,
         standby: List<String> = emptyList(),
         dropped: List<String> = emptyList(),
-        ownHosts: List<String> = emptyList()
+        ownHosts: List<String> = emptyList(),
+        quic: Boolean = true,
+        quiet: String = "",
+        awake: Boolean = true
     )
 
     /** The addresses that accept a TCP connection, with the milliseconds it took. */

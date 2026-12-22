@@ -157,4 +157,92 @@ class ServerHunterTest {
         assertEquals(1, ServerHealth.operatorRank("LTE ❶ | Все операторы", "MegaFon RUS"))
         assertEquals(2, ServerHealth.operatorRank("LTE ❹ | Билайн, Теле2, МТС", "MegaFon RUS"))
     }
+
+    private fun udp(key: String, host: String) = srv(key, "LTE $key", host).copy(kind = "hysteria2", udp = true)
+
+    @Test
+    fun `servers over UDP have no port to knock on and are asked at once`() = runTest {
+        val all = listOf(udp("hy", "10.2.0.1")) + (1..50).map { srv("n$it", "LTE $it", "10.3.0.$it") }
+        val knocked = Collections.synchronizedList(mutableListOf<String>())
+        val health = ServerHealth()
+        val hunter = ServerHunter(health, openPorts = { t -> knocked += t.map { it.first }; emptyMap() }) { if (it.udp) Timing(300) else null }
+        assertEquals(1, hunter.hunt(all, whitelist = true))
+        assertTrue(health.isLive("hy") && "10.2.0.1" !in knocked)
+        assertTrue(health.results().getValue("n1").closed && !health.results().getValue("hy").closed)
+    }
+
+    @Test
+    fun `a blocked kind of servers does not hold up the others`() = runTest {
+        val blocked = (1..300).map { udp("hy$it", "10.2.${it / 100}.${it % 100}") }
+        val works = (1..3).map { srv("tls$it", "Germany $it", "10.4.0.$it").copy(kind = "vless/ws/tls") }
+        val probed = Collections.synchronizedList(mutableListOf<String>())
+        val hunter = ServerHunter(ServerHealth(), openPorts = { t -> t.associateWith { 50L } }) { s ->
+            probed += s.key; if (s.udp) null else Timing(400)
+        }
+        assertEquals(3, hunter.hunt(blocked + works, whitelist = true, enough = 3))
+        assertTrue(probed.size < 30, "probed ${probed.size}")
+    }
+
+    @Test
+    fun `when only the blocked kind is left it still gets a chance`() = runTest {
+        val all = (1..60).map { udp("hy$it", "10.2.0.$it") }
+        val hunter = ServerHunter(ServerHealth(), openPorts = { emptyMap() }) { s -> if (s.key == "hy40") Timing(500) else null }
+        assertEquals(1, hunter.hunt(all, whitelist = true))
+    }
+
+    @Test
+    fun `a spare goes the other way`() {
+        val h = ServerHealth()
+        val all = listOf(srv("cur", "🇩🇪 1", "a"), srv("tcp1", "🇩🇪 2", "b"), srv("tcp2", "🇩🇪 3", "c"), udp("hy", "d"))
+        h.ok("cur", 100); h.ok("tcp1", 110); h.ok("tcp2", 120); h.ok("hy", 900)
+        assertEquals(listOf("hy", "tcp1"), h.standby(all, "cur").map { it.key })
+    }
+
+    @Test
+    fun `servers behind another one are marked, come last and are not spares`() = runTest {
+        val near = srv("near", "🇩🇪 LTE", "a"); val far = srv("far", "🇫🇷 Франция", "b"); val dead = srv("dead", "🇫🇷 2", "c")
+        val h = ServerHealth()
+        val hunter = ServerHunter(h, openPorts = { emptyMap() }) { null }
+        h.ok("near", 900)
+        val done = java.util.concurrent.atomic.AtomicInteger()
+        assertEquals(1, hunter.through(listOf(far, dead), stillValid = { true }, onDone = { done.addAndGet(it) }) { if (it.key == "far") Timing(300) else null })
+        assertEquals(2, done.get())
+        assertTrue(h.isThrough("far") && !h.isThrough("near"))
+        assertEquals(listOf("near", "far"), h.live(listOf(far, dead, near)).map { it.key })
+        assertEquals("near", ScoreMatrix(health = h).bestServer("app", listOf(far, near), whitelistMode = false)?.key)
+        h.ok("far", 200) // an ordinary repeated check goes the same way
+        assertTrue(h.isThrough("far"))
+        h.ok("other", 500)
+        assertEquals(listOf("other"), h.standby(listOf(near, far, srv("other", "🇳🇱 3", "d")), "near").map { it.key })
+    }
+
+    @Test
+    fun `only a Russian exit is open, so a foreign one behind it is better`() {
+        val ru = srv("ru", "🇷🇺 LTE", "a"); val far = srv("far", "🇫🇷 Франция", "b")
+        val h = ServerHealth(); h.ok("ru", 100); h.ok("far", 700, through = true)
+        assertEquals("far", h.live(listOf(ru, far)).first().key)
+        assertEquals("far", ScoreMatrix(health = h).bestServer("app", listOf(ru, far), whitelistMode = true)?.key)
+    }
+
+    @Test
+    fun `the server chosen by the user is used while it works`() {
+        val a = srv("fast", "🇩🇪 1", "a"); val b = srv("mine", "🇫🇷 2", "b")
+        val h = ServerHealth(); val m = ScoreMatrix(health = h)
+        m.chosen = "mine"
+        h.ok("fast", 100); h.ok("mine", 900, through = true)
+        assertEquals("mine", m.bestServer("app", listOf(a, b), whitelistMode = false)?.key)
+        h.fail("mine")
+        assertEquals("fast", m.bestServer("app", listOf(a, b), whitelistMode = false)?.key)
+    }
+
+    @Test
+    fun `the full check asks everyone`() = runTest {
+        val all = (1..150).map { srv("n$it", "S $it", "10.5.0.$it") } + (1..50).map { udp("hy$it", "10.6.0.$it") }
+        val h = ServerHealth(); val done = java.util.concurrent.atomic.AtomicInteger()
+        val hunter = ServerHunter(h, openPorts = { t -> t.filter { it.first.endsWith("7") }.associateWith { 20L } }) { Timing(100) }
+        hunter.checkAll(all, { true }) { done.addAndGet(it) }
+        assertEquals(200, done.get())
+        assertEquals(200, h.results().size)
+        assertEquals(50 + 15, h.live(all).size)
+    }
 }

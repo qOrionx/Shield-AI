@@ -68,8 +68,7 @@ class SubscriptionParserTest {
         assertEquals("trojan", gem.protocol)
 
         val hy2 = outcome.servers.first { it.address == "9.9.9.9" }
-        assertEquals(EngineBackendKind.HYSTERIA2, hy2.engine)
-        assertFalse(hy2.supported)
+        assertTrue(hy2.supported && hy2.udp)
     }
 
     @Test

@@ -14,6 +14,12 @@ class ScoreMatrix(
     initial: Map<String, Map<String, ScoreRecord>> = emptyMap(),
     val health: ServerHealth = ServerHealth()
 ) {
+    /** The server chosen by the user for everything, used while it works. */
+    @Volatile var chosen = ""
+
+    /** A server whose connections outlive a change of the way to it, see BrainController.findSteady. */
+    @Volatile var steady = ""
+
 
     companion object {
         const val ROUTE_DIRECT = "DIRECT"
@@ -110,8 +116,12 @@ class ScoreMatrix(
         if (usable.isEmpty()) return null
         // Among hundreds of servers most may be unreachable: stay within those known to work right now.
         val live = usable.filter { health.isLive(it.key, nowMs) }
-        val supported = live.ifEmpty { usable }
+        live.firstOrNull { it.key == chosen }?.let { return it }
         val isGemini = preferGeminiTag || pkg.lowercase().contains("bard") || pkg.lowercase().contains("gemini")
+        if (!isGemini) live.firstOrNull { it.key == steady }?.let { return it }
+        // A way through another server is longer: it is for what the servers that open directly cannot do.
+        val direct = live.filter { !health.isThrough(it.key) || (isGemini && ServerTag.GEMINI in it.tags) }
+        val supported = (if (direct.any { !ServerHealth.isDomesticExit(it) }) direct else live).ifEmpty { usable }
         val isYoutube = pkg.lowercase().contains("youtube")
 
         fun rank(s: ServerEntry): Double {
@@ -145,7 +155,8 @@ class ScoreMatrix(
             health.latency(s.key, nowMs)?.let { r += 0.40 + max(0.0, 0.60 - it / 2500.0) }
             if (health.isDead(s.key, nowMs)) r -= 0.80
             if (s.subscriptionId in expired) r -= 1.0
-            if (ServerHealth.isDomesticExit(s)) r -= 0.25
+            // Opens nothing that is blocked in Russia: only for want of anything else.
+            if (ServerHealth.isDomesticExit(s)) r -= 1.5
             // Slight penalty for benched servers when ignoreCooldown is used as fallback.
             if (rec.badUntilMs > nowMs) {
                 r -= 0.40

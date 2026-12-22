@@ -91,7 +91,7 @@ fun SettingsLogScreen(vm: MainViewModel) {
     pending?.let { sub ->
         AlertDialog(
             onDismissRequest = { pending = null },
-            title = { Text("Удалить «${sub.name}»?") },
+            title = { Text("Удалить «${subscriptionName(sub.name)}»?") },
             text = { Text("Серверы из других подписок останутся в списке.") },
             confirmButton = {
                 TextButton(onClick = { vm.removeSubscription(sub.id); pending = null }) {
@@ -218,7 +218,7 @@ fun SettingsLogScreen(vm: MainViewModel) {
                         Column(modifier = Modifier.padding(12.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(s.name, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                                    Text(subscriptionName(s.name), fontWeight = FontWeight.SemiBold, color = TextPrimary)
                                     val source = when {
                                         s.id in refreshing -> "Обновление…"
                                         s.url.isBlank() -> "Из текста"
@@ -276,6 +276,17 @@ fun SettingsLogScreen(vm: MainViewModel) {
                                 Switch(
                                     checked = settings.splitDnsEnabled,
                                     onCheckedChange = { v -> vm.updateSettings { it.copy(splitDnsEnabled = v) } }
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("QUIC для видео, если сервер его пропускает", fontSize = 13.sp, color = TextPrimary, modifier = Modifier.weight(1f))
+                                Switch(
+                                    checked = settings.quicEnabled,
+                                    onCheckedChange = { v -> vm.updateSettings { it.copy(quicEnabled = v) } }
                                 )
                             }
                             Row(

@@ -31,7 +31,10 @@ import java.util.Base64
 object SubscriptionParser {
 
     private val json = Json { ignoreUnknownKeys = true }
-    private val proxyProtocols = setOf("vless", "vmess", "trojan", "shadowsocks", "hysteria", "hysteria2")
+    private val proxyProtocols =
+        setOf("vless", "vmess", "trojan", "shadowsocks", "hysteria", "hysteria2", "wireguard", "socks", "http", "masque")
+    /** Links of servers that the core has no protocol for: they are shown with the reason, not lost silently. */
+    private val unknownLinks = Regex("""^(tuic|anytls|naive\+https|ssh|snell|juicity|mieru)://""", RegexOption.IGNORE_CASE)
 
     data class ParseOutcome(
         val servers: List<ServerEntry>,
@@ -77,7 +80,10 @@ object SubscriptionParser {
             text.startsWith("trojan://") ||
             text.startsWith("ss://") ||
             text.startsWith("hysteria2://") ||
-            text.startsWith("hy2://")
+            text.startsWith("hy2://") ||
+            text.startsWith("wireguard://") || text.startsWith("wg://") ||
+            text.startsWith("socks://") || text.startsWith("socks5://") ||
+            unknownLinks.containsMatchIn(text)
     }
 
     private fun parseHappJsonArray(raw: String, subscriptionId: String): ParseOutcome {
@@ -101,13 +107,6 @@ object SubscriptionParser {
                 val key = serverKey(ob.toString())
                 val rawLabel = remark.ifBlank { "server-$key" }
                 val label = if (idx > 1) "$rawLabel #$idx" else rawLabel
-                val (addr, port) = extractEndpoint(ob, protocol)
-                val engine = if (protocol == "hysteria" || protocol == "hysteria2") {
-                    EngineBackendKind.HYSTERIA2
-                } else {
-                    EngineBackendKind.XRAY
-                }
-                val supported = engine == EngineBackendKind.XRAY
                 val existing = seen[key]
                 if (existing != null) {
                     // Prefer descriptive non-"Авто" label when duplicate outbound appears.
@@ -118,19 +117,13 @@ object SubscriptionParser {
                     }
                     continue
                 }
-                seen[key] = ServerEntry(
+                seen[key] = derive(ServerEntry(
                     key = key,
                     label = label,
                     protocol = protocol,
-                    engine = engine,
                     outboundJson = ob.toString(),
-                    subscriptionId = subscriptionId,
-                    address = addr,
-                    port = port,
-                    tags = detectTags(label),
-                    supported = supported,
-                    unsupportedReason = if (supported) "" else "Требуется адаптер Hysteria2/sing-box"
-                )
+                    subscriptionId = subscriptionId
+                ))
             }
         }
         return ParseOutcome(seen.values.toList())
@@ -157,9 +150,12 @@ object SubscriptionParser {
                 line.startsWith("trojan://") -> parseTrojan(line, subscriptionId)
                 line.startsWith("ss://") -> parseShadowsocks(line, subscriptionId)
                 line.startsWith("hysteria2://") || line.startsWith("hy2://") -> parseHysteria2(line, subscriptionId)
+                line.startsWith("wireguard://") || line.startsWith("wg://") -> parseWireguard(line, subscriptionId)
+                line.startsWith("socks://") || line.startsWith("socks5://") -> parseSocks(line, subscriptionId)
+                unknownLinks.containsMatchIn(line) -> parseUnknown(line, subscriptionId)
                 else -> null
             } ?: continue
-            seen.putIfAbsent(entry.key, entry)
+            seen.putIfAbsent(entry.key, derive(entry))
         }
         return ParseOutcome(seen.values.toList(), notice = notice, hwidRequired = hwidRequired)
     }
@@ -341,29 +337,86 @@ object SubscriptionParser {
         )
     }
 
+    /** user, host, port and name of a link; java.net.URI refuses names with "_" and lists of ports. */
+    private class Link(val user: String, val host: String, val port: Int, val params: Map<String, String>, val name: String)
+
+    private fun link(raw: String, defaultPort: Int): Link? {
+        val body = raw.substringAfter("://").substringBefore('#')
+        val place = body.substringBefore('?').trimEnd('/').substringBefore('/')
+        val at = place.lastIndexOf('@')
+        val hostPort = place.substring(at + 1)
+        val colon = hostPort.lastIndexOf(':').takeIf { it > hostPort.lastIndexOf(']') } ?: hostPort.length
+        val host = hostPort.substring(0, colon).trim('[', ']').ifBlank { return null }
+        val port = hostPort.substring(colon).drop(1).split(',', '-').first().ifBlank { "$defaultPort" }.toIntOrNull() ?: return null
+        val name = urlDecode(raw.substringAfter('#', "")).ifBlank { "$host:$port" }
+        return Link(if (at < 0) "" else urlDecode(place.substring(0, at).replace("+", "%2B")), host, port, parseQuery(body.substringAfter('?', "")), name)
+    }
+
+    /** The core reads the link itself: Hysteria has many ways to write one. */
     private fun parseHysteria2(rawUri: String, subscriptionId: String): ServerEntry? {
-        val normalized = rawUri.replaceFirst("hy2://", "hysteria2://")
-        val uri = try { URI(normalized) } catch (_: Exception) { return null }
-        val host = uri.host ?: return null
-        val port = if (uri.port > 0) uri.port else 443
-        val remark = urlDecode(uri.rawFragment.orEmpty()).ifBlank { "$host:$port" }
+        val at = link(rawUri, 443) ?: return null
         val ob = buildJsonObject {
             put("protocol", "hysteria2")
             put("uri", rawUri)
         }
-        return ServerEntry(
-            key = serverKey(rawUri),
-            label = remark,
-            protocol = "hysteria2",
-            engine = EngineBackendKind.HYSTERIA2,
-            outboundJson = ob.toString(),
-            subscriptionId = subscriptionId,
-            address = host,
-            port = port,
-            tags = detectTags(remark),
-            supported = false,
-            unsupportedReason = "Готово к подключению адаптера Hysteria2/sing-box"
-        )
+        return ServerEntry(serverKey(rawUri), at.name, "hysteria2", outboundJson = ob.toString(),
+            subscriptionId = subscriptionId, address = at.host, port = at.port)
+    }
+
+    private fun parseWireguard(rawUri: String, subscriptionId: String): ServerEntry? {
+        val at = link(rawUri, 51820) ?: return null
+        fun get(vararg names: String) = names.firstNotNullOfOrNull { n -> at.params.entries.firstOrNull { it.key.equals(n, true) }?.value }?.ifBlank { null }
+        val host = if (':' in at.host) "[${at.host}]" else at.host
+        val ob = buildJsonObject {
+            put("protocol", "wireguard")
+            put("settings", buildJsonObject {
+                put("secretKey", at.user.ifBlank { get("privatekey", "secretkey") ?: return null })
+                put("address", buildJsonArray { (get("address", "ip") ?: "10.0.0.2/32").split(',').forEach { add(JsonPrimitive(it.trim())) } })
+                put("peers", buildJsonArray {
+                    add(buildJsonObject {
+                        put("publicKey", get("publickey", "peer_public_key") ?: return null)
+                        get("presharedkey", "psk")?.let { put("preSharedKey", it) }
+                        put("endpoint", "$host:${at.port}")
+                    })
+                })
+                get("mtu")?.toIntOrNull()?.let { put("mtu", it.coerceIn(1280, 1420)) }
+                get("reserved")?.split(',')?.mapNotNull { it.trim().toIntOrNull() }?.takeIf { it.size == 3 }
+                    ?.let { r -> put("reserved", buildJsonArray { r.forEach { add(JsonPrimitive(it)) } }) }
+            })
+        }
+        return ServerEntry(serverKey(ob.toString()), at.name, "wireguard", outboundJson = ob.toString(),
+            subscriptionId = subscriptionId, address = at.host, port = at.port)
+    }
+
+    private fun parseSocks(rawUri: String, subscriptionId: String): ServerEntry? {
+        val at = link(rawUri, 1080) ?: return null
+        val user = if (':' in at.user || at.user.isEmpty()) at.user else decodeBase64Safe(at.user) ?: at.user
+        val ob = buildJsonObject {
+            put("protocol", "socks")
+            put("settings", buildJsonObject {
+                put("servers", buildJsonArray {
+                    add(buildJsonObject {
+                        put("address", at.host)
+                        put("port", at.port)
+                        if (':' in user) put("users", buildJsonArray {
+                            add(buildJsonObject {
+                                put("user", user.substringBefore(':'))
+                                put("pass", user.substringAfter(':'))
+                            })
+                        })
+                    })
+                })
+            })
+        }
+        return ServerEntry(serverKey(ob.toString()), at.name, "socks", outboundJson = ob.toString(),
+            subscriptionId = subscriptionId, address = at.host, port = at.port)
+    }
+
+    private fun parseUnknown(rawUri: String, subscriptionId: String): ServerEntry? {
+        val at = link(rawUri, 443) ?: return null
+        val protocol = rawUri.substringBefore("://").substringBefore('+').lowercase()
+        return ServerEntry(serverKey(rawUri), at.name, protocol, outboundJson = buildJsonObject { put("protocol", protocol) }.toString(),
+            subscriptionId = subscriptionId, address = at.host, port = at.port)
     }
 
     private fun buildStreamSettings(
@@ -381,10 +434,13 @@ object SubscriptionParser {
                 put("publicKey", params["pbk"].orEmpty())
                 put("shortId", params["sid"].orEmpty())
                 params["spx"]?.let { put("spiderX", it) }
+                params["pqv"]?.let { put("mldsa65Verify", it) }
             })
             "tls" -> put("tlsSettings", buildJsonObject {
                 put("serverName", params["sni"] ?: defaultHost)
                 params["fp"]?.let { put("fingerprint", it) }
+                (params["pcs"] ?: params["pinSHA256"])?.let { put("pinnedPeerCertSha256", it) }
+                if ((params["allowInsecure"] ?: params["insecure"]) in setOf("1", "true")) put("allowInsecure", true)
                 params["alpn"]?.let { alpn ->
                     put("alpn", buildJsonArray {
                         alpn.split(',').filter { it.isNotBlank() }.forEach { add(JsonPrimitive(it.trim())) }
@@ -400,12 +456,24 @@ object SubscriptionParser {
                 }
             })
             "grpc" -> put("grpcSettings", buildJsonObject {
-                put("serviceName", params["serviceName"].orEmpty())
+                put("serviceName", (params["serviceName"] ?: params["path"]).orEmpty())
+                params["authority"]?.let { put("authority", it) }
+                if (params["mode"] == "multi") put("multiMode", true)
             })
             "xhttp", "splithttp" -> put("xhttpSettings", buildJsonObject {
                 put("path", params["path"] ?: "/")
                 params["host"]?.let { put("host", it) }
                 params["mode"]?.let { put("mode", it) }
+                params["extra"]?.let { runCatching { json.parseToJsonElement(it) as JsonObject }.getOrNull() }?.let { put("extra", it) }
+            })
+            "tcp", "raw" -> if (params["headerType"] == "http") put("tcpSettings", buildJsonObject {
+                put("header", buildJsonObject {
+                    put("type", "http")
+                    put("request", buildJsonObject {
+                        put("path", buildJsonArray { add(JsonPrimitive(params["path"] ?: "/")) })
+                        params["host"]?.let { h -> put("headers", buildJsonObject { put("Host", buildJsonArray { add(JsonPrimitive(h)) }) }) }
+                    })
+                })
             })
             "httpupgrade" -> put("httpupgradeSettings", buildJsonObject {
                 put("path", params["path"] ?: "/")
@@ -434,17 +502,56 @@ object SubscriptionParser {
         return tags
     }
 
-    private fun extractEndpoint(ob: JsonObject, protocol: String): Pair<String, Int> {
-        val settings = ob["settings"] as? JsonObject ?: return "" to 0
-        val arr: JsonArray? = when (protocol) {
-            "vless", "vmess" -> settings["vnext"] as? JsonArray
-            "trojan", "shadowsocks", "hysteria", "hysteria2" -> settings["servers"] as? JsonArray
-            else -> null
+    /** Fills in what follows from the settings of the server. Servers saved by older versions go through it too. */
+    fun derive(s: ServerEntry): ServerEntry {
+        val ob = runCatching { json.parseToJsonElement(s.outboundJson) as JsonObject }.getOrNull() ?: JsonObject(emptyMap())
+        val stream = ob["streamSettings"] as? JsonObject
+        fun word(o: JsonObject?, name: String) = (o?.get(name) as? JsonPrimitive)?.contentOrNull?.lowercase()?.ifBlank { null }
+        val (address, port) = extractEndpoint(ob)
+        val protocol = s.protocol.lowercase()
+        val network = when (val n = word(stream, "network") ?: word(stream, "method") ?: "tcp") {
+            "raw" -> "tcp"; "splithttp" -> "xhttp"; "mkcp" -> "kcp"; "h2" -> "http"; else -> n
         }
-        val first = arr?.firstOrNull() as? JsonObject ?: return "" to 0
-        val addr = (first["address"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-        val port = (first["port"] as? JsonPrimitive)?.intOrNull ?: 0
-        return addr to port
+        val alpn = ((stream?.get("tlsSettings") as? JsonObject)?.get("alpn") as? JsonArray)?.map { (it as? JsonPrimitive)?.contentOrNull }
+        val own = when (protocol) { "hysteria", "hysteria2" -> "hysteria2"; "wireguard", "masque" -> protocol; else -> null }
+        val nameless = word(stream, "security") == "reality" && word(stream?.get("realitySettings") as? JsonObject, "serverName") == null
+        val supported = protocol in proxyProtocols && !nameless
+        return s.copy(
+            address = address.ifBlank { s.address },
+            port = if (address.isBlank()) s.port else port,
+            tags = detectTags(s.label),
+            kind = own ?: "$protocol/$network/${word(stream, "security") ?: "none"}",
+            udp = own != null || network == "kcp" || network == "quic" || (network == "xhttp" && alpn == listOf("h3")),
+            supported = supported,
+            unsupportedReason = if (supported) "" else if (nameless) "в подписке нет имени сайта для Reality"
+                else "ядро пока не умеет ${s.protocol.uppercase()}"
+        )
+    }
+
+    /** "VLESS · Reality", "Hysteria 2": how the kind of a server is called on the screen. */
+    fun kindName(s: ServerEntry): String {
+        val parts = s.kind.split('/')
+        val protocol = when (parts[0]) {
+            "hysteria2" -> "Hysteria 2"; "wireguard" -> "WireGuard"; "shadowsocks" -> "Shadowsocks"; "trojan" -> "Trojan"
+            "vmess" -> "VMess"; else -> parts[0].ifBlank { s.protocol }.uppercase()
+        }
+        val transport = when (val t = parts.getOrNull(1)) {
+            null, "tcp" -> null; "grpc" -> "gRPC"; "ws" -> "WebSocket"; "httpupgrade" -> "HTTPUpgrade"; else -> t.uppercase()
+        }
+        val security = when (parts.getOrNull(2)) { "reality" -> "Reality"; "tls" -> "TLS"; else -> null }
+        return listOfNotNull(protocol, transport, security).joinToString(" · ")
+    }
+
+    /** Xray writes a server either in a list or, since 2025, right in the settings. */
+    private fun extractEndpoint(ob: JsonObject): Pair<String, Int> {
+        val settings = ob["settings"] as? JsonObject ?: return "" to 0
+        fun text(o: JsonObject, name: String) = (o[name] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        val at = if (text(settings, "address").isNotBlank()) settings
+            else listOf("vnext", "servers", "peers").firstNotNullOfOrNull { (settings[it] as? JsonArray)?.firstOrNull() as? JsonObject }
+            ?: return "" to 0
+        val endpoint = text(at, "endpoint")
+        if (endpoint.isNotBlank()) return endpoint.substringBeforeLast(':').trim('[', ']') to (endpoint.substringAfterLast(':').toIntOrNull() ?: 0)
+        return text(at, "address") to (text(at, "port").toIntOrNull() ?: 0)
     }
 
     fun serverKey(canonical: String): String {

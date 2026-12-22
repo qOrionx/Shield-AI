@@ -64,8 +64,15 @@ data class ServerEntry(
     val globalLatencyMs: Long = 0L,
     val lastGlobalOk: Long = 0L,
     val supported: Boolean = true,
-    val unsupportedReason: String = ""
-)
+    val unsupportedReason: String = "",
+    /** Protocol, transport and protection, "vless/tcp/reality": networks block servers of one kind together. */
+    val kind: String = "",
+    /** Goes over UDP: there is no port to knock on before a real check. */
+    val udp: Boolean = false
+) {
+    /** Its session does not depend on the address it comes from: the way to it may change under open connections. */
+    val movable: Boolean get() = kind.startsWith("hysteria") || kind.startsWith("wireguard")
+}
 
 @Serializable
 data class SubscriptionConfig(
@@ -227,6 +234,8 @@ data class AppSettings(
     /** Root only: applications see an ordinary network, Android has no VPN. */
     val transparentMode: Boolean = false,
     val splitDnsEnabled: Boolean = true,
+    /** QUIC (HTTP/3) goes through servers that pass datagrams, otherwise applications are told to take TCP. */
+    val quicEnabled: Boolean = true,
     val localDns: String = "77.88.8.8",
     val remoteDns: String = "1.1.1.1",
     val ruProbeUrls: List<String> = listOf(
@@ -240,7 +249,9 @@ data class AppSettings(
         "https://www.google.com/generate_204",
         "https://1.1.1.1/cdn-cgi/trace"
     ),
-    val activeScanCooldownSec: Int = 180
+    val activeScanCooldownSec: Int = 180,
+    /** The server chosen by the user, empty - the application chooses. */
+    val chosenServer: String = ""
 )
 
 @Serializable

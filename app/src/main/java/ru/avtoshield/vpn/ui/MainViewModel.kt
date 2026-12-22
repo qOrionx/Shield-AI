@@ -4,8 +4,6 @@ import android.app.Application
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.delay
 import android.os.SystemClock
-import ru.avtoshield.vpn.model.ProbeRequest
-import ru.avtoshield.vpn.model.RouteKind
 import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -42,7 +40,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val dpiList = brain.dpiList
 
     val searching = MutableStateFlow(false)
-    val measurements = MutableStateFlow<Map<String, Long>>(emptyMap())
+    /** Results of the automatic search, of the full check and of the button of one server are the same marks. */
+    val serverResults = flow { while (true) { emit(brain.serverResults()); delay(700) } }
+        .flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(0), brain.serverResults())
+    val checked: StateFlow<ru.avtoshield.vpn.brain.BrainController.Check?> = brain.checked
+    /** The server that is being checked by its own button. */
+    val checking = MutableStateFlow<String?>(null)
     private val changes = Dispatchers.IO.limitedParallelism(1)
     val sharing = app.sharing.info
     val modem = app.modem.state
@@ -73,16 +76,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }.flowOn(Dispatchers.IO).stateIn(viewModelScope, SharingStarted.WhileSubscribed(0, 0), Traffic())
 
-    fun measure(key: String) {
-        if (!vpnRunning.value || !searching.compareAndSet(false, true)) return
+    fun checkServer(key: String) {
+        if (!vpnRunning.value || !checking.compareAndSet(null, key)) return
         viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val result = if (brain.ensureServerLoaded(key)) app.goCore.probeUrl(
-                    ProbeRequest(RouteKind.VPN, serverKey = key,
-                        url = "https://connectivitycheck.gstatic.com/generate_204", timeoutMs = 5500)
-                ) else null
-                measurements.update { it + (key to (result?.takeIf { r -> r.ok }?.let { r -> r.rttMs.takeIf { it > 0 } ?: r.latencyMs } ?: -1L)) }
-            } finally { searching.value = false }
+            try { brain.checkServer(key) } finally { checking.value = null }
+        }
+    }
+
+    fun checkAllServers() = brain.checkAllServers()
+
+    /** "" - the application chooses. */
+    fun chooseServer(key: String) {
+        if (!checking.compareAndSet(null, key)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try { brain.chooseServer(key) } finally { checking.value = null }
         }
     }
 
