@@ -8,9 +8,26 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/qOrionx/Shield-AI/releases/latest/download/Shield-AI.apk"><img src="docs/download.svg" alt="Скачать Щит AI для Android" width="368"></a><br>
+  <sub><a href="#как-установить">Как установить</a> · <a href="https://github.com/qOrionx/Shield-AI/releases/latest">Что нового</a></sub>
+</p>
+
+<p align="center">
   Форк <a href="https://github.com/gtx225/AvtoShield">АвтоЩита</a> от <a href="https://github.com/gtx225">gtx225</a>.<br>
   Ставится рядом с оригиналом, удачное предлагается обратно.
 </p>
+
+## Как установить
+
+1. [Скачайте APK](https://github.com/qOrionx/Shield-AI/releases/latest/download/Shield-AI.apk) и откройте его. Если Android спросит, разрешите установку из браузера или Telegram.
+2. Скопируйте ссылку на подписку у своего VPN-провайдера.
+3. В приложении откройте «Настройки» → «Подписки» → «Вставить из буфера».
+4. Вернитесь на главный экран и нажмите на круг. Сервер выберется сам.
+
+> [!IMPORTANT]
+> «Щит AI» — это маршрутизатор, а не VPN-провайдер. Своих серверов в нём нет, нужна подписка вашего провайдера. За серверы, которые вы добавите, мы не отвечаем.
+
+Нужен Android 10 или новее и процессор arm64, то есть почти любой телефон последних лет. Root не обязателен: он нужен только для прозрачного режима и подбора диапазона LTE. Это тестовая версия.
 
 ## Чем отличается
 

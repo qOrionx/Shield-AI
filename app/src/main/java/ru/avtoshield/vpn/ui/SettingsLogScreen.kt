@@ -382,14 +382,14 @@ fun SettingsLogScreen(vm: MainViewModel) {
                             )
                             Spacer(Modifier.height(2.dp))
                             Text(
-                                "Сборка ${BuildConfig.BUILD_TYPE} · MIT License · Без зашитых подписок и ключей",
+                                "Сборка ${BuildConfig.BUILD_TYPE} · MIT License · Без зашитых подписок и ключей · На основе АвтоЩита от gtx225",
                                 fontSize = 11.sp,
                                 color = TextSecondary
                             )
                             Spacer(Modifier.height(8.dp))
-                            val repoUrl = "https://github.com/gtx225/AvtoShield"
+                            val repoUrl = "https://github.com/qOrionx/Shield-AI"
                             Text(
-                                text = "GitHub: github.com/gtx225/AvtoShield",
+                                text = "GitHub: github.com/qOrionx/Shield-AI",
                                 fontSize = 13.sp,
                                 color = Indigo,
                                 textDecoration = TextDecoration.Underline,
