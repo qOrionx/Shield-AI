@@ -1126,3 +1126,52 @@ async fn quic_exits() {
         println!("{}", line.unwrap());
     }
 }
+
+/// `SPEEDS=-`: how fast the exits of the subscriptions are behind every kind of way. Prints numbers only.
+#[tokio::test(flavor = "multi_thread")]
+async fn speeds() {
+    if std::env::var("SPEEDS").is_err() {
+        return;
+    }
+    let all: Vec<serde_json::Value> = serde_json::from_str(&std::io::read_to_string(std::io::stdin()).unwrap()).unwrap();
+    let (exits, entries) = exits_and_entries(&all).await;
+    let engine = Arc::new(Engine::new(Arc::new(Resolver::default())).unwrap());
+    async fn speed(engine: &Engine, key: &str, outbound: &serde_json::Value) -> String {
+        if engine.upsert(key, outbound).is_err() {
+            return "-".into();
+        }
+        let start = Instant::now();
+        let mut bytes = 0;
+        let run = async {
+            let target = crate::engine::target("speed.cloudflare.com", 80, xray_routing::Network::Tcp);
+            let mut stream = engine.dial_tcp(key, &target, false).await.ok()?;
+            stream.write_all(b"GET /__down?bytes=90000000 HTTP/1.1\r\nHost: speed.cloudflare.com\r\n\r\n").await.ok()?;
+            stream.flush().await.ok()?;
+            let mut buf = vec![0; 65536];
+            while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                bytes += n;
+            }
+            Some(())
+        };
+        let _ = timeout(Duration::from_millis(3500), run).await;
+        engine.remove(key);
+        format!("{:.2}", bytes as f64 / 1e6 / start.elapsed().as_secs_f64())
+    }
+    let looks = exits.iter().enumerate().map(|(n, exit)| {
+        let engine = &engine;
+        async move { (speed(engine, &format!("d{n}"), exit).await != "0.00").then(|| exit.clone()) }
+    });
+    let direct: Vec<_> = futures_util::future::join_all(looks).await.into_iter().flatten().take(2).collect();
+    for (n, way) in entries.iter().chain(&direct).enumerate() {
+        println!("way {n} {} alone: {} MB/s", way["protocol"], speed(&engine, &format!("a{n}"), way).await);
+    }
+    for (n, exit) in exits.iter().take(7).enumerate() {
+        let mut line = format!("exit {n}:");
+        for way in entries.iter().take(1).chain(&direct) {
+            let mut outbound = exit.clone();
+            outbound["ways"] = serde_json::json!([{"key": "w", "outbound": way}]);
+            line += &format!(" {}", speed(&engine, &format!("s{n}"), &outbound).await);
+        }
+        println!("{line}");
+    }
+}
