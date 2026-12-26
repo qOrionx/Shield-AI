@@ -88,6 +88,8 @@ pub struct Route {
     pub drop_quic: bool,
     /// Chosen by the user: never replace the server.
     pub pinned: bool,
+    /// When no server gets an answer, the connection may go without one.
+    pub direct: bool,
 }
 
 impl Route {
@@ -98,11 +100,12 @@ impl Route {
             strategy: String::new(),
             drop_quic: false,
             pinned: false,
+            direct: false,
         }
     }
 
-    /// Reads "KIND|server|strategy|flags"; flags are q (drop QUIC) and p (pinned). Anything unexpected blocks the
-    /// connection instead of leaking it past the rules.
+    /// Reads "KIND|server|strategy|flags"; flags are q (drop QUIC), p (pinned) and d (may go directly). Anything
+    /// unexpected blocks the connection instead of leaking it past the rules.
     fn parse(raw: &str) -> Self {
         let fields: Vec<&str> = raw.split('|').collect();
         let [kind, server, strategy, flags] = fields[..] else {
@@ -120,6 +123,7 @@ impl Route {
             strategy: strategy.to_owned(),
             drop_quic: flags.contains('q'),
             pinned: flags.contains('p'),
+            direct: flags.contains('d'),
         }
     }
 }
@@ -182,6 +186,7 @@ mod tests {
             assert_eq!(Route::parse(raw).kind, Kind::Block, "{raw}");
         }
         let route = Route::parse("VPN|key||qp");
-        assert!(route.kind == Kind::Vpn && route.server == "key" && route.drop_quic && route.pinned);
+        assert!(route.kind == Kind::Vpn && route.server == "key" && route.drop_quic && route.pinned && !route.direct);
+        assert!(Route::parse("VPN|key||d").direct);
     }
 }

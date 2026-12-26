@@ -79,6 +79,12 @@ pub fn hello_complete(buf: &[u8]) -> bool {
     buf.len() >= 5 + record && record >= 4 + body
 }
 
+/// Whether the first bytes may be sent again when they got no answer. A form on a plain page must not be sent twice,
+/// and without any bytes the site speaks first.
+pub fn may_repeat(first: &[u8]) -> bool {
+    !first.is_empty() && ![&b"POST "[..], b"PUT ", b"PATCH ", b"DELETE "].iter().any(|word| first.starts_with(word))
+}
+
 pub fn http_host(buf: &[u8]) -> Option<String> {
     const METHODS: [&[u8]; 8] = [
         b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"PATCH ", b"OPTIONS ", b"CONNECT ",

@@ -25,7 +25,7 @@ use crate::stack::{Config, Host, Stack};
 
 // ---- The application: routes are written in the names of sites ----
 
-/// "v-KEY.x" - through a server, "p-KEY.x" - through this one only, "d.x" - directly, "o.x" - only directly,
+/// "v-KEY.x" - through a server, "w-KEY.x" - the same, but directly when no server helps, "p-KEY.x" - through this one only, "d.x" - directly, "o.x" - only directly,
 /// "s.x" - past inspection. Without a name the port tells.
 extern "C" fn select_route(
     _: *const c_char,
@@ -38,6 +38,7 @@ extern "C" fn select_route(
     let label = domain.split('.').next().unwrap();
     let route = match (label.split_once('-'), label) {
         (Some(("v", key)), _) => format!("VPN|{key}||"),
+        (Some(("w", key)), _) => format!("VPN|{key}||d"),
         (Some(("p", key)), _) => format!("VPN|{key}||p"),
         (_, "d") => "DIRECT|||".to_owned(),
         (_, "o") => "DIRECT|||p".to_owned(),
@@ -84,6 +85,8 @@ enum Mood {
     Slow(u64),
     /// Takes everything and never answers.
     Silent,
+    /// Takes the first bytes and closes the connection.
+    Closes,
     Refuses,
     /// Loses the first datagram of every question.
     Lossy,
@@ -141,6 +144,7 @@ impl Servers for Fake {
                 // It may fall silent under connections that are already open.
                 let pause = match moods.lock().unwrap().get(&key).copied().unwrap_or(mood) {
                     Mood::Silent => continue,
+                    Mood::Closes => return,
                     Mood::Slow(ms) if !greeted => Some(ms),
                     _ => None,
                 };
@@ -638,6 +642,129 @@ async fn quic_goes_on_through_another_server() {
         assert_eq!(serve(port, 0xC0).3.await.unwrap(), UdpServed::Unreachable);
     }
     assert!(stack.passes_quic("b"), "one site is not a reason to give up on the server");
+}
+
+// ---- Protocols that cannot be read ----
+
+fn game(site: &str) -> Vec<u8> {
+    format!("GET / HTTP/1.1\r\nHost: {site}\r\n\r\n").into_bytes()
+}
+
+fn port(port: u16) -> SocketAddr {
+    ([203, 0, 113, 5], port).into()
+}
+
+/// What the application sees when nobody answers: the connection is closed, or it gives up itself.
+async fn unanswered(opened: &mut Option<HostTcp>) {
+    let stream = &mut opened.as_mut().expect("the connection opens").stream;
+    let answer = timeout(Duration::from_secs(3), stream.read_u8()).await;
+    assert!(!matches!(answer, Ok(Ok(_))), "{answer:?}");
+    *opened = None;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_game_that_gets_no_answer_goes_another_way() {
+    {
+        let servers = Fake::new(&[("a", Mood::Silent), ("b", Mood::Silent), ("c", Mood::Good)]);
+        let stack = stack(config("a", &["b", "c"]), &servers);
+        // Every new attempt of the application goes through the next server.
+        unanswered(&mut open(&stack, port(5999), &game("v-a.one")).await).await;
+        unanswered(&mut open(&stack, port(5999), &game("v-a.one")).await).await;
+        assert_eq!(who(&mut open(&stack, port(5999), &game("v-a.one")).await).await, "c");
+        // Other addresses of the game begin with what works, and other protocols are left alone.
+        assert_eq!(who(&mut open(&stack, port(5999), &game("v-a.two")).await).await, "c");
+        unanswered(&mut open(&stack, port(6000), &game("v-a.two")).await).await;
+        // On another network everything is found out again.
+        stack.update(|cfg| cfg.network = "street".into(), &[]);
+        unanswered(&mut open(&stack, port(5999), &game("v-a.two")).await).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_hangs_up_on_a_game_is_replaced_before_it_notices() {
+    let servers = Fake::new(&[("a", Mood::Closes), ("b", Mood::Closes), ("c", Mood::Good)]);
+    let stack = stack(config("a", &["b", "c"]), &servers);
+    let start = Tick::now();
+    let raw = game("v-a.hung");
+    let mut opened = open(&stack, port(5999), &raw).await;
+    assert_eq!(who(&mut opened).await, "c");
+    assert!(start.elapsed() < Duration::from_millis(100), "{:?}", start.elapsed());
+    let mut echo = vec![0; raw.len()];
+    opened.as_mut().unwrap().stream.read_exact(&mut echo).await.unwrap();
+    assert_eq!(echo, raw, "the first bytes come once");
+    let dials = servers.dials.load(Ordering::SeqCst);
+    assert_eq!(who(&mut open(&stack, port(5999), &game("v-a.next")).await).await, "c");
+    assert_eq!(servers.dials.load(Ordering::SeqCst), dials + 1, "the next one goes there at once");
+    // A form is not sent twice.
+    let form = b"POST / HTTP/1.1\r\nHost: v-a.form\r\n\r\n";
+    unanswered(&mut open(&stack, port(80), form).await).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_silent_game_does_not_set_the_server_aside() {
+    let servers = Fake::new(&[("a", Mood::Good), ("b", Mood::Good)]);
+    let stack = stack(config("a", &["b"]), &servers);
+    who(&mut open(&stack, https(), &hello("v-a.works")).await).await;
+    servers.set("a", Mood::Silent);
+    let games = [open(&stack, port(5999), &game("v-a.x")).await, open(&stack, port(5998), &game("v-a.y")).await];
+    servers.set("a", Mood::Good);
+    sleep(Duration::from_secs(6)).await;
+    who(&mut open(&stack, https(), &hello("v-a.works")).await).await;
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(who(&mut open(&stack, https(), &hello("v-a.works")).await).await, "a");
+    drop(games);
+}
+
+#[tokio::test]
+async fn a_game_goes_past_the_servers_only_where_it_may_and_back() {
+    let servers = Fake::new(&[("a", Mood::Closes), ("b", Mood::Good), ("x", Mood::Closes)]);
+    let stack = stack(config("a", &[]), &servers);
+    let answers = site(true).await;
+    assert_eq!(who(&mut open(&stack, answers, &game("w-a.may")).await).await, "site");
+    for _ in 0..3 {
+        unanswered(&mut open(&stack, answers, &game("v-a.may-not")).await).await;
+        unanswered(&mut open(&stack, answers, &game("p-x.game")).await).await;
+    }
+    assert!(reports("v-a.may-not").await.iter().all(|(route, outcome)| route == "VPN:a" && outcome == "blackhole"));
+    assert!(reports("w-a.may").await.iter().any(|(route, outcome)| route == "DIRECT" && outcome == "ok"));
+
+    // What is silent directly opens through a server.
+    stack.update(|cfg| cfg.server = "b".into(), &[]);
+    let silent = site(false).await;
+    unanswered(&mut open(&stack, silent, &game("d.silent")).await).await;
+    assert_eq!(who(&mut open(&stack, silent, &game("d.silent")).await).await, "b");
+    unanswered(&mut open(&stack, silent, &game("o.silent")).await).await;
+    unanswered(&mut open(&stack, silent, &game("o.silent")).await).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_what_rests_for_hours_takes_the_quiet_server() {
+    let servers = Fake::new(&[("steady", Mood::Good), ("tcp", Mood::Good)]);
+    let mut cfg = config("steady", &["tcp"]);
+    (cfg.quiet, cfg.awake) = ("tcp".into(), true);
+    let stack = stack(cfg, &servers);
+    assert_eq!(who(&mut open(&stack, port(5999), &game("v-steady.game")).await).await, "steady");
+    assert_eq!(who(&mut open(&stack, port(5228), &game("v-steady.push")).await).await, "tcp");
+    stack.update(|cfg| cfg.awake = false, &[]);
+    assert_eq!(who(&mut open(&stack, port(5999), &game("v-steady.night")).await).await, "tcp");
+}
+
+#[tokio::test(start_paused = true)]
+async fn datagrams_without_an_answer_go_another_way() {
+    let servers = Fake::new(&[("a", Mood::Silent), ("b", Mood::Good)]);
+    let stack = stack(config("a", &["b"]), &servers);
+    let (up, call, _down, _stop) = HostUdpFlow::detached(flow(([203, 0, 113, 9], 7000).into()));
+    let first = tokio::spawn({ let stack = stack.clone(); async move { Host(stack).serve_udp(call).await } });
+    let start = Tick::now();
+    for _ in 0..3 {
+        up.send(b"move".to_vec().into()).await.unwrap();
+    }
+    assert_eq!(first.await.unwrap(), UdpServed::Done);
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    let (up, call, mut down, _stop) = HostUdpFlow::detached(flow(([203, 0, 113, 9], 7000).into()));
+    tokio::spawn(async move { Host(stack).serve_udp(call).await });
+    up.send(b"move".to_vec().into()).await.unwrap();
+    assert_eq!(down.recv().await.unwrap().to_vec(), b"move");
 }
 
 // ---- Other devices ----

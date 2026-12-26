@@ -16,6 +16,7 @@ mod stack;
 #[cfg(test)]
 mod tests;
 mod tunnel;
+mod ways;
 
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};

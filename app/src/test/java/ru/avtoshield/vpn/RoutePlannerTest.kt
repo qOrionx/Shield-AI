@@ -137,4 +137,22 @@ class RoutePlannerTest {
         assertEquals(RouteKind.VPN, planner.decide("com.google.android.apps.labs.language.tailwind", "", "142.250.1.1", 443, "tcp", NetworkMode.NORMAL, "wifi", null, allServers, now).kind)
         assertEquals(RouteKind.DIRECT, planner.decide("com.yandex.searchapp", "", "77.88.55.80", 443, "tcp", NetworkMode.NORMAL, "wifi", null, allServers, now).kind)
     }
+
+    @Test
+    fun `only an ordinary application may go past the servers, and not when the user has picked one`() {
+        val matrix = ScoreMatrix()
+        val planner = RoutePlanner(matrix, DpiStrategyManager())
+        fun route(pkg: String, domain: String = "", mode: NetworkMode = NetworkMode.NORMAL, rule: AppRuleMode? = null) =
+            planner.decide(pkg, domain, "8.8.8.8", 5999, "tcp", mode, "cell", rule?.let { AppRule(pkg, it) }, allServers)
+        val game = "com.some.game"
+        for (route in listOf(ScoreMatrix.ROUTE_DIRECT, ScoreMatrix.ROUTE_DPI)) matrix.penalize(game, route, "blackhole", 0.3)
+        val decision = route(game)
+        assertEquals(RouteKind.VPN, decision.kind)
+        assertEquals(true, decision.mayGoDirect)
+        assertEquals(false, route(game, mode = NetworkMode.WHITELIST).mayGoDirect)
+        assertEquals(false, route(game, domain = "chatgpt.com").mayGoDirect)
+        assertEquals(false, route(game, rule = AppRuleMode.FORCE_VPN_AUTO).mayGoDirect)
+        matrix.chosen = "s1"
+        assertEquals(false, route(game).mayGoDirect)
+    }
 }

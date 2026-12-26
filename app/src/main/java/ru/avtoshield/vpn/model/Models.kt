@@ -168,7 +168,9 @@ data class RouteDecision(
     val dpiStrategy: String = "",
     val dropQuic: Boolean = false,
     /** Chosen by the user: the core must not replace this server on its own. */
-    val pinned: Boolean = false
+    val pinned: Boolean = false,
+    /** When no server gets an answer to a protocol that cannot be read (games, calls), it may go directly. */
+    val mayGoDirect: Boolean = false
 )
 
 @Serializable

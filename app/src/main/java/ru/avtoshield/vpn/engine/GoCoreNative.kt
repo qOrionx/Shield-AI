@@ -81,7 +81,8 @@ class GoCoreNative : ProxyEngineBackend {
         val decision = callbacks?.selectRoute(pkg, domain, dstIp, dstPort, proto)
             ?: RouteDecision(RouteKind.BLOCK)
         // Called for every connection, hence a plain string; parsed by protocol.ParseRoute.
-        val flags = (if (decision.dropQuic) "q" else "") + (if (decision.pinned) "p" else "")
+        val flags = (if (decision.dropQuic) "q" else "") + (if (decision.pinned) "p" else "") +
+            (if (decision.mayGoDirect) "d" else "")
         return "${decision.kind.name}|${decision.serverKey}|${decision.dpiStrategy}|$flags"
     }
 

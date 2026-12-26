@@ -171,7 +171,10 @@ class RoutePlanner(
                 dropQuic = true
             )
         }
+        // Nothing here is hidden from the site: these applications start directly. But a server picked by the user is
+        // picked for everything.
         return pickVpnOrDirect(pkg, servers, whitelist = false, nowMs = nowMs)
+            .copy(mayGoDirect = scoreMatrix.chosen.isBlank())
     }
 
     private data class Pick(val servers: List<ServerEntry>, val version: Long, val atMs: Long, val key: String?)

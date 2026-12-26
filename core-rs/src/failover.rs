@@ -177,8 +177,17 @@ pub struct Opened {
 
 /// Sends the hello and waits for the beginning of the answer: the only real proof that the way works.
 async fn ask(stream: &mut BoxedTransportStream, hello: &[u8]) -> Result<Vec<u8>, String> {
+    say(stream, hello).await?;
+    listen(stream).await
+}
+
+pub async fn say(stream: &mut BoxedTransportStream, hello: &[u8]) -> Result<(), String> {
     stream.write_all(hello).await.map_err(|e| describe(&e))?;
-    stream.flush().await.map_err(|e| describe(&e))?;
+    stream.flush().await.map_err(|e| describe(&e))
+}
+
+/// The beginning of the answer. Nothing is lost when it is not waited for to the end.
+pub async fn listen(stream: &mut BoxedTransportStream) -> Result<Vec<u8>, String> {
     let mut first = Vec::with_capacity(16 * 1024);
     match stream.read_buf(&mut first).await {
         Ok(0) => Err("closed without an answer".to_owned()),

@@ -20,14 +20,24 @@ use xray_transport::{BoxedTransportStream, TransportStream};
 use crate::dns::{self, Cache, Sessions};
 use crate::dpi;
 use crate::engine::{target, Servers};
-use crate::failover::{Opened, Paths, Pulse, QUIC_ASK_AGAIN};
+use crate::failover::{listen, say, Opened, Paths, Pulse, QUIC_ASK_AGAIN};
 use crate::hooks::{self, Kind, Route};
 use crate::net::{self, describe};
+use crate::ways::{Place, Ways, DIRECT};
 use crate::{quic, sniff};
 
 /// The DNS server given to applications (see AvtoShieldVpnService).
 const TUN_DNS: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 111, 0, 2));
 const STALL_AFTER: Duration = Duration::from_secs(8);
+/// Several datagrams without an answer for that long go another way.
+const UDP_SILENT: Duration = Duration::from_secs(4);
+const UDP_SILENT_AFTER: u64 = 3;
+/// Closed by the application before the site had time to answer.
+const LEFT_EARLY: Duration = Duration::from_secs(2);
+/// Connecting without a server when there is another way too.
+const DIRECT_WAIT: Duration = Duration::from_secs(4);
+/// How long the first answer to an application is waited for.
+const FIRST_ANSWER: Duration = Duration::from_millis(1500);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const QUIC_REFUSED_FOR: Duration = Duration::from_secs(60);
 /// A QUIC connection that came here from another server must be recognised by the site in that time.
@@ -35,6 +45,11 @@ const KEEP_AWAKE: Duration = Duration::from_secs(16);
 /// The same for a new one.
 const QUIC_WAIT: Duration = Duration::from_millis(3000);
 const QUIC_MOVED_WAIT: Duration = Duration::from_millis(1500);
+
+/// Notifications and mail: silent for hours, open for days.
+fn rests(port: u16) -> bool {
+    matches!(port, 110 | 143 | 993 | 995 | 1883 | 5222 | 5223 | 5228..=5230 | 8883)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Config {
@@ -104,6 +119,7 @@ pub struct Stack {
     quic_dead: Mutex<HashMap<IpAddr, Instant>>,
     quic_refused: Mutex<HashMap<(SocketAddr, SocketAddr), Instant>>,
     pub paths: Mutex<Paths>,
+    ways: Mutex<Ways>,
     flows: Mutex<HashMap<u64, Flow>>,
     next_flow: AtomicU64,
     pub dns: Cache,
@@ -129,6 +145,7 @@ impl Stack {
             quic_dead: Mutex::default(),
             quic_refused: Mutex::default(),
             paths: Mutex::default(),
+            ways: Mutex::default(),
             flows: Mutex::default(),
             next_flow: AtomicU64::new(0),
             dns: Cache::default(),
@@ -161,6 +178,7 @@ impl Stack {
             self.dead_direct.lock().unwrap().clear();
             self.dns.clear();
             self.paths.lock().unwrap().clear();
+            self.ways.lock().unwrap().clear();
             if let Some(servers) = &self.servers {
                 servers.network_changed();
             }
@@ -312,8 +330,8 @@ impl Stack {
             None => self.name_of(ip),
         };
         let (pkg, mut route) = self.route(false, flow, &domain, &cfg).await;
-        let web = matches!(port, 80 | 443 | 8080 | 8443);
-        if route.kind == Kind::Vpn && !route.pinned && !cfg.quiet.is_empty() && !(web && cfg.awake) {
+        let preferred = route.server.clone();
+        if route.kind == Kind::Vpn && !route.pinned && !cfg.quiet.is_empty() && (rests(port) || !cfg.awake) {
             if let Some(servers) = self.servers.as_ref().filter(|servers| servers.stays(&route.server)) {
                 if servers.has(&cfg.quiet) {
                     route.server.clone_from(&cfg.quiet);
@@ -339,7 +357,22 @@ impl Stack {
         let mut strategy = String::new();
         let mut key = String::new();
         let hello = sniff::hello_complete(&first).then_some(&first[..]);
+        let place = hello.is_none().then(|| place(&pkg, ip, port, &domain, false));
+        let ways = place.as_ref().map(|place| self.ways_for(place, &route, &preferred, &cfg)).unwrap_or_default();
+        let mut delivered = false;
         let opened = match route.kind {
+            _ if ways.len() > 1 => {
+                let addr = self.direct_addr(flow.destination, &domain, &cfg).await;
+                let bypass = (route.kind == Kind::Bypass).then(|| {
+                    strategy = self.strategy(&route, &domain, &cfg);
+                    dpi::find(&strategy)
+                });
+                let place = place.as_ref().expect("ways belong to a place");
+                self.open_known(place, ways.clone(), addr, &target, bypass, &first).await.map(|(opened, sent)| {
+                    delivered = sent;
+                    opened
+                })
+            }
             Kind::Vpn if route.server.is_empty() => Err("no vpn server selected".to_owned()),
             Kind::Vpn => {
                 let keys = self.candidates(&route.server, route.pinned);
@@ -347,10 +380,7 @@ impl Stack {
                 self.open_raced(&keys, &target, hello).await
             }
             Kind::Bypass => {
-                strategy = Some(route.strategy.clone())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| self.store.get(&cfg.network, &domain))
-                    .unwrap_or_else(|| "oob-midsld".to_owned());
+                strategy = self.strategy(&route, &domain, &cfg);
                 self.bypass(flow.destination, dpi::find(&strategy), &first).await
             }
             _ => {
@@ -376,7 +406,11 @@ impl Stack {
         if let Ok(opened) = &opened {
             key.clone_from(&opened.key);
         }
-        let label = if key.is_empty() { route.kind.label().to_owned() } else { format!("VPN:{key}") };
+        let label = match (key.is_empty(), route.kind) {
+            (false, _) => format!("VPN:{key}"),
+            (true, Kind::Vpn) if ways.len() > 1 => Kind::Direct.label().to_owned(),
+            (true, kind) => kind.label().to_owned(),
+        };
         let mut event = Event {
             pkg,
             domain,
@@ -408,7 +442,7 @@ impl Stack {
         let (id, close) = self.track(&key);
         let pulse = (!key.is_empty()).then(|| self.pulse_of(&key));
         let answered = !answer.is_empty();
-        let sent = answered || route.kind == Kind::Bypass && key.is_empty();
+        let sent = answered || delivered || route.kind == Kind::Bypass && key.is_empty();
         if !sent && !first.is_empty() {
             let written = async {
                 stream.write_all(&first).await?;
@@ -419,30 +453,136 @@ impl Stack {
                 event.outcome = "rst";
                 event.error = describe(&error);
                 self.emit(event);
+                if let Some(place) = &place {
+                    self.ways.lock().unwrap().silent(place, &key, true);
+                }
                 return None;
             }
             if let Some(pulse) = &pulse {
                 pulse.sent();
             }
         }
-        let relay = Relay::new(self.clone(), id, stream, answer, pulse, Some(event));
+        let mut relay = Relay::new(self.clone(), id, stream, answer, pulse, Some(event));
+        relay.trial = place.clone().filter(|_| ways.len() > 1).map(|place| (place, key.clone()));
         relay.seen.tx.store(first.len() as u64, Ordering::Relaxed);
         self.sent.fetch_add(first.len() as u64, Ordering::Relaxed);
-        if !key.is_empty() && !answered && !first.is_empty() {
+        if (!key.is_empty() || ways.len() > 1) && !answered && !first.is_empty() {
             // Protocols that cannot be safely repeated still tell that the server is silent.
             let (seen, stack) = (Arc::downgrade(&relay.seen), Arc::downgrade(self));
             tokio::spawn(async move {
                 sleep(STALL_AFTER).await;
                 if let (Some(seen), Some(stack)) = (seen.upgrade(), stack.upgrade()) {
-                    if seen.rx.load(Ordering::Relaxed) == 0 {
-                        stack.note_fail(&key, "tcp");
-                    } else {
+                    let silent = seen.rx.load(Ordering::Relaxed) == 0;
+                    if let Some(place) = place.filter(|_| silent) {
+                        stack.ways.lock().unwrap().silent(&place, &key, true);
+                    }
+                    // A server that answers everybody else is not to blame for one silent site.
+                    let others = (0..STALL_AFTER.as_millis() as i64).contains(&stack.last_answer_ms(&key));
+                    if !key.is_empty() && !silent {
                         stack.note_ok(&key, Duration::ZERO);
+                    } else if !key.is_empty() && !others {
+                        stack.note_fail(&key, "tcp");
                     }
                 }
             });
         }
         Some(HostTcp { stream: Box::new(relay), close })
+    }
+
+    fn strategy(&self, route: &Route, domain: &str, cfg: &Config) -> String {
+        Some(route.strategy.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.store.get(&cfg.network, domain))
+            .unwrap_or_else(|| "oob-midsld".to_owned())
+    }
+
+    /// All ways open to a connection whose first bytes cannot be repeated, the most promising first. Empty when the
+    /// way is not ours to change.
+    fn ways_for(&self, place: &Place, route: &Route, preferred: &str, cfg: &Config) -> Vec<String> {
+        if route.pinned || !cfg.guests.is_empty() || self.servers.is_none() {
+            return Vec::new();
+        }
+        let past_server = matches!(route.kind, Kind::Direct | Kind::Bypass);
+        let server = if past_server { &cfg.server } else { &route.server };
+        let mut ways = if matches!(server.as_str(), "" | "direct" | "block") {
+            Vec::new()
+        } else {
+            self.candidates(server, false)
+        };
+        if !past_server && !preferred.is_empty() && !ways.iter().any(|way| way == preferred) {
+            ways.push(preferred.to_owned());
+        }
+        if past_server {
+            ways.insert(0, DIRECT.to_owned());
+        } else if route.direct && !cfg.whitelist {
+            ways.push(DIRECT.to_owned());
+        }
+        self.ways.lock().unwrap().order(place, ways)
+    }
+
+    /// Opens a connection the first way that lets it. The true beside it means that `first` has been delivered.
+    ///
+    /// When the application comes to this port for the first time, the answer is waited for: a way that closes the
+    /// connection without a word is replaced before the application notices. Mere silence is not repeated elsewhere,
+    /// the application may have more to say; its next connection goes another way.
+    async fn open_known(
+        &self,
+        place: &Place,
+        mut ways: Vec<String>,
+        addr: SocketAddr,
+        target: &Target,
+        bypass: Option<dpi::Strategy>,
+        first: &[u8],
+    ) -> Result<(Opened, bool), String> {
+        let meeting = sniff::may_repeat(first) && self.ways.lock().unwrap().meet(place);
+        let mut error = String::new();
+        while let Some(way) = ways.first() {
+            let past_server = way.is_empty();
+            let group: Vec<String> = ways.iter().take_while(|way| way.is_empty() == past_server).cloned().collect();
+            let opened = if !past_server {
+                self.open_raced(&group, target, None).await
+            } else if let Some(strategy) = bypass {
+                self.bypass(addr, strategy, first).await
+            } else {
+                net::dial_tcp(addr, DIRECT_WAIT)
+                    .await
+                    .map(|stream| Opened { key: String::new(), stream: Box::new(stream), first: Vec::new() })
+                    .map_err(|e| describe(&e))
+            };
+            let mut opened = match opened {
+                Ok(opened) => opened,
+                Err(e) => {
+                    if error.is_empty() {
+                        error = e;
+                    }
+                    ways.drain(..group.len());
+                    continue;
+                }
+            };
+            let delivered = past_server && bypass.is_some();
+            if !meeting {
+                return Ok((opened, delivered));
+            }
+            let written = if delivered { Ok(()) } else { say(&mut opened.stream, first).await };
+            let answer = match written {
+                Ok(()) => timeout(FIRST_ANSWER, listen(&mut opened.stream)).await.unwrap_or(Ok(Vec::new())),
+                Err(e) => Err(e),
+            };
+            match answer {
+                Ok(answer) => {
+                    opened.first = answer;
+                    return Ok((opened, true));
+                }
+                Err(e) => {
+                    self.ways.lock().unwrap().silent(place, &opened.key, true);
+                    if error.is_empty() {
+                        error = e;
+                    }
+                    ways.retain(|way| *way != opened.key);
+                }
+            }
+        }
+        Err(error)
     }
 
     async fn bypass(&self, addr: SocketAddr, strategy: dpi::Strategy, first: &[u8]) -> Result<Opened, String> {
@@ -508,6 +648,15 @@ impl Stack {
         if kind == Kind::Bypass {
             kind = if cfg.whitelist && !route.server.is_empty() { Kind::Vpn } else { Kind::Direct };
         }
+        // QUIC tells us itself whether it is answered, everything else is remembered.
+        let place = (port != 443).then(|| place(&pkg, ip, port, &domain, true));
+        let ways = match &place {
+            Some(place) => self.ways_for(place, &Route { kind, ..route.clone() }, &route.server, &cfg),
+            None => Vec::new(),
+        };
+        if let Some(way) = ways.first().filter(|_| ways.len() > 1) {
+            kind = if way.is_empty() { Kind::Direct } else { Kind::Vpn };
+        }
         let mut event = Event {
             pkg,
             domain,
@@ -523,8 +672,11 @@ impl Stack {
                 .await
                 .map(|socket| Arc::new(Direct(socket)) as Arc<dyn crate::engine::Datagrams>)
                 .map_err(|e| describe(&e)),
-            (Kind::Vpn, Some(servers)) if !route.server.is_empty() => {
-                key = self.candidates(&route.server, route.pinned).swap_remove(0);
+            (Kind::Vpn, Some(servers)) if !route.server.is_empty() || ways.len() > 1 => {
+                key = match ways.first() {
+                    Some(way) => way.clone(),
+                    None => self.candidates(&route.server, route.pinned).swap_remove(0),
+                };
                 event.route = format!("VPN:{key}");
                 let target = Target::new(TargetAddr::Ip(ip), port, Network::Udp);
                 timeout(Duration::from_secs(8), servers.open_udp(&key, &target))
@@ -536,6 +688,9 @@ impl Stack {
         let remote = match remote {
             Ok(remote) => remote,
             Err(error) => {
+                if let Some(place) = &place {
+                    self.ways.lock().unwrap().silent(place, &key, true);
+                }
                 event.outcome = "connect_fail";
                 event.error = error;
                 self.emit(event);
@@ -551,6 +706,7 @@ impl Stack {
         // QUIC survives a change of the server: its next packet simply opens a new flow here. But only if the site
         // recognises the connection, otherwise the application has to be told.
         let moved = AtomicBool::new(false);
+        let asked = AtomicU64::new(0);
         let up = async {
             let mut begun = false;
             while let Some(datagram) = flow.recv().await {
@@ -566,6 +722,7 @@ impl Stack {
                 }
                 *last.lock().unwrap() = Tick::now();
                 seen.tx.fetch_add(datagram.len() as u64, Ordering::Relaxed);
+                asked.fetch_add(1, Ordering::Relaxed);
                 self.sent.fetch_add(datagram.len() as u64, Ordering::Relaxed);
             }
         };
@@ -583,7 +740,11 @@ impl Stack {
                         self.note_quic(&key, true);
                     }
                 }
-                seen.rx.fetch_add(len, Ordering::Relaxed);
+                if seen.rx.fetch_add(len, Ordering::Relaxed) == 0 {
+                    if let Some(place) = &place {
+                        self.ways.lock().unwrap().answered(place, &key);
+                    }
+                }
                 self.received.fetch_add(len, Ordering::Relaxed);
             }
         };
@@ -608,7 +769,27 @@ impl Stack {
                 sleep_until(until).await;
             }
         };
+        // Datagrams are lost on every way, so the next ones may simply go another one: a new flow opens for them.
+        let elsewhere = async {
+            let Some(place) = place.as_ref().filter(|_| ways.len() > 1) else {
+                return std::future::pending::<()>().await;
+            };
+            loop {
+                sleep(UDP_SILENT).await;
+                if seen.rx.load(Ordering::Relaxed) > 0 {
+                    return std::future::pending::<()>().await;
+                }
+                if asked.load(Ordering::Relaxed) >= UDP_SILENT_AFTER {
+                    let mut known = self.ways.lock().unwrap();
+                    known.silent(place, &key, true);
+                    if known.untried(place, &ways) {
+                        return;
+                    }
+                }
+            }
+        };
         let served = tokio::select! {
+            () = elsewhere => UdpServed::Done,
             () = up => UdpServed::Done,
             () = down => UdpServed::Done,
             () = idle => UdpServed::Done,
@@ -645,6 +826,11 @@ impl Stack {
         event.outcome = if event.tx_bytes > 0 && event.rx_bytes == 0 { "blackhole" } else { "ok" };
         self.emit(event);
     }
+}
+
+fn place(app: &str, ip: IpAddr, port: u16, domain: &str, udp: bool) -> Place {
+    let host = if domain.is_empty() { ip.to_string() } else { domain.to_owned() };
+    Place { app: app.to_owned(), host, port, udp }
 }
 
 pub struct Direct(pub tokio::net::UdpSocket);
@@ -751,6 +937,11 @@ struct Relay {
     seen: Arc<Seen>,
     pulse: Option<Arc<Pulse>>,
     event: Option<Event>,
+    /// The way is being tried: whether it works is to be remembered.
+    trial: Option<(Place, String)>,
+    /// Closed from the other side.
+    ended: bool,
+    since: Tick,
 }
 
 impl Relay {
@@ -762,11 +953,15 @@ impl Relay {
         pulse: Option<Arc<Pulse>>,
         event: Option<Event>,
     ) -> Self {
-        Self { stack, id, inner, first: io::Cursor::new(first), seen: Arc::default(), pulse, event }
+        Self { stack, id, inner, first: io::Cursor::new(first), seen: Arc::default(), pulse, event, trial: None, ended: false, since: Tick::now() }
     }
 
     fn got(&self, n: u64) {
-        self.seen.rx.fetch_add(n, Ordering::Relaxed);
+        if self.seen.rx.fetch_add(n, Ordering::Relaxed) == 0 {
+            if let Some((place, way)) = &self.trial {
+                self.stack.ways.lock().unwrap().answered(place, way);
+            }
+        }
         self.stack.received.fetch_add(n, Ordering::Relaxed);
         if let Some(pulse) = &self.pulse {
             pulse.got(n);
@@ -777,6 +972,11 @@ impl Relay {
 impl Drop for Relay {
     fn drop(&mut self) {
         self.stack.flows.lock().unwrap().remove(&self.id);
+        let asked = self.seen.tx.load(Ordering::Relaxed) > 0 && self.seen.rx.load(Ordering::Relaxed) == 0;
+        if let Some((place, way)) = self.trial.take().filter(|_| asked) {
+            let sure = self.ended || self.since.elapsed() > LEFT_EARLY;
+            self.stack.ways.lock().unwrap().silent(&place, &way, sure);
+        }
         if let Some(event) = self.event.take() {
             self.stack.finish(event, &self.seen);
         }
@@ -794,12 +994,21 @@ impl AsyncRead for Relay {
             if at + n == self.first.get_ref().len() {
                 self.first = io::Cursor::default();
             }
-        } else if Pin::new(&mut self.inner).poll_read(cx, buf)?.is_pending() {
-            return Poll::Pending;
+        } else {
+            match Pin::new(&mut self.inner).poll_read(cx, buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => {
+                    self.ended = true;
+                    return Poll::Ready(Err(error));
+                }
+            }
         }
         let n = (buf.filled().len() - before) as u64;
         if n > 0 {
             self.got(n);
+        } else if buf.remaining() > 0 {
+            self.ended = true;
         }
         Poll::Ready(Ok(()))
     }
