@@ -33,7 +33,7 @@ import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** What GitHub says about the latest release. */
-data class Release(val version: String, val notes: String, val url: String, val size: Long, val sha256: String) {
+data class Release(val version: String, val changes: List<String>, val url: String, val size: Long, val sha256: String) {
     companion object {
         const val FILE = "Shield-AI.apk"
 
@@ -48,21 +48,18 @@ data class Release(val version: String, val notes: String, val url: String, val 
             val digest = file["digest"]?.jsonPrimitive?.content.orEmpty()
             Release(
                 version = text("tag_name").removePrefix("v").ifBlank { error("no version") },
-                notes = readable(text("body")),
+                changes = changes(text("body")),
                 url = url,
                 size = file["size"]?.jsonPrimitive?.longOrNull ?: 0L,
                 sha256 = digest.takeIf { it.startsWith("sha256:") }?.removePrefix("sha256:").orEmpty().lowercase()
             )
         }.getOrNull()
 
-        /** Release notes are written for the site: headings, stars and links are of no use in a small window. */
-        internal fun readable(markdown: String): String = markdown.lines()
-            .map { line ->
-                line.trim().replace(Regex("""\[([^]]*)]\([^)]*\)"""), "$1").replace("**", "").replace("`", "")
-                    .replace(Regex("""^#+\s*"""), "").replace(Regex("""^[-*]\s+"""), "• ")
-            }
-            .filterNot { it.startsWith("<") || it.startsWith("|") }
-            .joinToString("\n").replace(Regex("\n{3,}"), "\n\n").trim()
+        /** Notes are written for the site: of them only the points of the list fit a small window. */
+        internal fun changes(markdown: String): List<String> = markdown.lines().map { it.trim() }
+            .filter { it.startsWith("- ") || it.startsWith("* ") }
+            .map { it.drop(2).replace(Regex("""\[([^]]*)]\([^)]*\)"""), "$1").replace("**", "").replace("`", "").trim() }
+            .filter { it.isNotEmpty() }
 
         /** 0.10.0 is newer than 0.9.1, and 0.3.0 is newer than 0.3.0-beta. */
         fun isNewer(found: String, installed: String): Boolean {
@@ -148,7 +145,7 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
         notifications.notify(
             NOTIFICATION, NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_shield_tile)
-                .setContentTitle("Найдена новая версия ${release.version}")
+                .setContentTitle("Найдено новое обновление ${release.version}")
                 .setContentText("Нажмите, чтобы обновить Щит AI")
                 .setContentIntent(open).setAutoCancel(true).build()
         )

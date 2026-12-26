@@ -16,7 +16,7 @@ class UpdatesTest {
     fun `reads what GitHub says about the release`() {
         val url = "https://github.com/qOrionx/Shield-AI/releases/download/v0.3.0-beta/Shield-AI.apk"
         val release = Release.parse(answer("Shield-AI.apk", url))!!
-        assertEquals(Release("0.3.0-beta", "Что нового\n\n• Игры грузятся, подробнее\n• Ещё", url, 42, "ab12"), release)
+        assertEquals(Release("0.3.0-beta", listOf("Игры грузятся, подробнее", "Ещё"), url, 42, "ab12"), release)
         assertNull(Release.parse(answer("other.apk", url)), "a release without the application")
         assertNull(Release.parse(answer("Shield-AI.apk", "http://example.com/Shield-AI.apk")), "a file from elsewhere")
         for (wrong in listOf("", "Not Found", "{}", """{"message":"API rate limit exceeded"}""")) assertNull(Release.parse(wrong))
