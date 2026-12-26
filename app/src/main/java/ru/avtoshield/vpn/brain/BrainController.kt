@@ -215,6 +215,7 @@ class BrainController(
             pendingNetworkCheckJob?.cancel()
             loadedServerCache.clear()
             health.reset()
+            routePlanner.sites.clear()
             nextHuntMs = 0L
             _networkId.value = "default"
             networkDns = null
@@ -248,7 +249,10 @@ class BrainController(
             // Keep whitelistDetector aligned with current _networkMode so the immediate probe below
             // always triggers applyNetworkMode() on a real mode change (never sticks in old WHITELIST).
             whitelistDetector.resetOnNetworkChange(_networkMode.value)
+            routePlanner.sites.clear()
             health.reset()
+            health.network = "$newNetId|$operator"
+            speedAfterMs = 0L
             nextHuntMs = 0L
             // Preserve persisted DPI cooldowns across cold-start ("default" -> actual network);
             // only clear them when genuinely switching from one real network to another.
@@ -354,6 +358,7 @@ class BrainController(
                 android.util.Log.d("ShieldAI", "[EV] ${ev.pkg} ${ev.domain}:${ev.dstPort}/${ev.proto} ${if (key == ev.route) key else "VPN $kind"} ${ev.outcome} ${ev.latencyMs} мс ↑${ev.txBytes} ↓${ev.rxBytes}")
             }
             noteVpnOutcome(ev, now)
+            noteSite(ev, now)
             val pkg = ev.pkg
             val hasPkg = pkg.isNotBlank() && pkg != "unknown"
             val prev = if (hasPkg) appStates.value[pkg] else null
@@ -364,7 +369,7 @@ class BrainController(
                 currentRoute = prev?.currentRoute,
                 dpiBenched = scoreMatrix.isBenched(pkg, ScoreMatrix.ROUTE_DPI, now)
             )
-            if (ev.route == "DPI_BYPASS" && ev.outcome != "ok" && ev.outcome != "tls_ok") {
+            if (ev.route == "DPI_BYPASS" && ev.outcome != "open" && ev.outcome != "ok" && ev.outcome != "tls_ok") {
                 if (staleDpi) {
                     log("INFO", "Устаревший сокет DPI (${ev.strategy}) на ${ev.domain.ifBlank { ev.dstIp }} [$pkg]: ${ev.outcome}", pkg)
                 } else {
@@ -378,7 +383,7 @@ class BrainController(
             }
             // Russian applications and sites stay direct: the core itself repeats an unanswered request through a
             // server, site by site. One dead address must not move the whole application to a server.
-            if (ev.outcome != "ok" && ev.outcome != "tls_ok" && staysDirect(pkg, ev.domain)) continue
+            if (ev.outcome != "open" && ev.outcome != "ok" && ev.outcome != "tls_ok" && staysDirect(pkg, ev.domain)) continue
             val action = telemetryEvaluator.onEvent(ev, now)
             if (action.shouldFailover) {
                 val ruleMode = _rules.value[pkg]?.mode
@@ -760,17 +765,19 @@ class BrainController(
             }
             if (found.size >= 4 && (!wantsQuic || withQuic.isNotEmpty())) break
         }
-        val best = found.minByOrNull { it.value + if (it.key in withQuic) 0 else QUIC_WORTH_MS }
+        val best = found.minByOrNull { health.cost(it.key, it.value) + if (it.key in withQuic) 0 else QUIC_WORTH_MS }
         if (best == null) {
             log("WL", "Выход, который не рвёт соединения, не найден: не ответил ни один из ${minOf(all.size, STEADY_LOOK)}")
             return
         }
-        val usual = health.live(_servers.value).firstOrNull { !it.movable }?.let { health.latency(it.key) } ?: Long.MAX_VALUE / 4
-        val spare = found.minus(best.key).minByOrNull { it.value }?.key
+        val usual = health.live(_servers.value).firstOrNull { !it.movable }?.let { health.cost(it.key) } ?: Long.MAX_VALUE / 4
+        val spare = found.minus(best.key).minByOrNull { health.cost(it.key, it.value) }?.key
         found.keys.filter { it != best.key && it != spare && it != defaultVpnKey }.forEach(::unloadServer)
         if (!valid()) return
-        if (best.value > usual * 2 + 200) {
-            log("WL", "Выход, который не рвёт соединения, слишком медленный: ${best.value} мс против $usual")
+        if (health.cost(best.key, best.value) > usual * 2 + 200) {
+            // Not looked for again at once: a search asks a dozen servers.
+            steadyAtMs = System.currentTimeMillis() + 60 * 60_000L
+            log("WL", "Выход, который не рвёт соединения, слишком медленный: ${health.cost(best.key, best.value)} мс против $usual")
             return
         }
         scoreMatrix.steady = best.key
@@ -828,6 +835,56 @@ class BrainController(
                 (before?.let { " (было $it)" } ?: "") + ", пинг ${health.ping(best.key) ?: "—"} мс")
         } finally {
             hunting.set(false)
+        }
+        measureSpeeds()
+    }
+
+    @Volatile private var speedAfterMs = 0L
+    private val measuring = java.util.concurrent.atomic.AtomicBoolean()
+
+    /**
+     * Who answers first is not always who downloads fastest, and video needs the second. A few of the best are measured,
+     * once in several hours for a network, and only while the user downloads nothing.
+     */
+    private suspend fun measureSpeeds() {
+        val now = System.currentTimeMillis()
+        if (!vpnRunning.value || scoreMatrix.chosen.isNotBlank() || now < speedAfterMs || hunting.get() || !measuring.compareAndSet(false, true)) return
+        speedAfterMs = now + 5 * 60_000L
+        try {
+            val netId = _networkId.value
+            val quick = health.live(_servers.value).filter { !ServerHealth.isDomesticExit(it) && !health.isThrough(it.key) }
+                .sortedBy { health.latency(it.key) ?: Long.MAX_VALUE }
+            val steady = quick.filter { it.key == scoreMatrix.steady }
+            val list = (steady + quick.filter { it.key == defaultVpnKey } + quick).distinctBy { it.address }.take(5).filter { health.speed(it.key) == null }
+            // Three known are enough to choose from until they get old, but the exit in use must be among them.
+            if (list.isEmpty() || quick.count { health.speed(it.key) != null } >= 3 && steady.none { it in list }) return
+            val words = ArrayList<String>()
+            for (s in list) {
+                val wasLoaded = loadedServerCache.containsKey(s.key)
+                if (!ensureServerLoaded(s.key)) continue
+                val kbps = backend.measureSpeed(s.key)
+                if (!wasLoaded && s.key != defaultVpnKey && s.key != scoreMatrix.steady) unloadServer(s.key)
+                if (!vpnRunning.value || netId != _networkId.value) return
+                if (kbps == null) {
+                    log("INFO", "Скорость измерю позже: сейчас идёт загрузка")
+                    break
+                }
+                health.measured(s.key, kbps)
+                words += s.label + if (kbps > 0) " ${ServerHealth.speedWords(kbps)}" else " нет"
+            }
+            if (words.isEmpty()) return
+            log("SWITCH", "Скорость серверов: ${words.joinToString(", ")}")
+            // Unbroken connections are worth something, but not a download many times slower.
+            val kept = health.cost(scoreMatrix.steady)
+            val best = quick.filter { it.key != scoreMatrix.steady }.mapNotNull { health.cost(it.key) }.minOrNull()
+            if (kept != null && best != null && kept > best * 2 + 200) {
+                log("SWITCH", "Выход, который не рвёт соединения, качает слишком медленно, беру быстрый сервер")
+                scoreMatrix.steady = ""
+                steadyAtMs = System.currentTimeMillis() + 60 * 60_000L
+            }
+            useLiveServers()
+        } finally {
+            measuring.set(false)
         }
     }
 
@@ -948,6 +1005,41 @@ class BrainController(
         syncTunConfig()
     }
 
+    private val siteFailures = setOf("blackhole", "timeout", "rst", "connect_fail", "tls_fail")
+
+    private fun noteSite(ev: TelemetryEvent, now: Long) {
+        if (ev.proto == "udp" || ev.dstPort != 443 || ev.domain.isBlank() || !ev.route.startsWith("VPN:")) return
+        val ok = ev.outcome == "open" || (ev.outcome == "ok" || ev.outcome == "tls_ok") && ev.rxBytes > 0
+        if (!ok && ev.outcome !in siteFailures) return
+        val mode = _rules.value[ev.pkg]?.mode
+        if (mode != null && mode != AppRuleMode.AUTO && mode != AppRuleMode.FORCE_VPN_AUTO) return
+        if (routePlanner.sites.note(ev.domain, ok, now)) scope.launch { findSiteServer(ev.domain, ev.route.removePrefix("VPN:")) }
+    }
+
+    /** The site did not open through [failed], while the server works: asks other live servers for this very site. */
+    private suspend fun findSiteServer(domain: String, failed: String) {
+        if (!vpnRunning.value) return
+        val netId = _networkId.value
+        fun ask(key: String): Long? {
+            if (!ensureServerLoaded(key)) return null
+            val res = backend.probeUrl(ProbeRequest(RouteKind.VPN, serverKey = key, url = "https://$domain/", timeoutMs = 5000))
+            return if (res.statusCode > 0) res.latencyMs.coerceAtLeast(1) else null
+        }
+        routePlanner.sites.forget(domain)
+        // It opens by now, or the server itself is silent: that is not about the site.
+        if (ask(failed) != null || probeServer(failed) == null) return
+        val others = health.live(_servers.value).filter { it.key != failed }.distinctBy { it.address }.take(12)
+        for (group in others.chunked(4)) {
+            val found = coroutineScope { group.map { s -> async(Dispatchers.IO) { ask(s.key)?.let { s to it } } }.awaitAll() }.filterNotNull()
+            val (server, ms) = found.minByOrNull { it.second } ?: continue
+            if (!vpnRunning.value || netId != _networkId.value) return
+            routePlanner.sites.choose(domain, server.key, System.currentTimeMillis())
+            log("SWITCH", "$domain не открывался через общий сервер, для него выбран ${server.label} ($ms мс)")
+            return
+        }
+        log("WARN", "$domain не открывается ни через один из ${others.size} рабочих серверов")
+    }
+
     /** Failures seen by real traffic of any app. They cost nothing and work with the screen off too. */
     private fun noteVpnOutcome(ev: TelemetryEvent, now: Long) {
         if (!ev.route.startsWith("VPN:")) return
@@ -968,7 +1060,7 @@ class BrainController(
         }
         val trigger = synchronized(vpnFailures) {
             when {
-                ev.outcome == "ok" && ev.rxBytes > 0 -> { vpnFailures.remove(key); false }
+                ev.outcome == "open" || ev.outcome == "ok" && ev.rxBytes > 0 -> { vpnFailures.remove(key); false }
                 // Open connections got no answer for seconds: check the server at once.
                 ev.outcome == "stall" -> true
                 ev.proto == "udp" || ev.outcome == "ok" -> false
@@ -1047,6 +1139,7 @@ class BrainController(
                 refreshStandby(key)
                 reviveChosen()
                 findSteady()
+                scope.launch { measureSpeeds() }
                 return
             }
             lastDefaultProbeMs = now
@@ -1628,7 +1721,7 @@ class BrainController(
         val fastest = live.firstOrNull()
         val keep = current != null && fastest != null &&
             (ServerHealth.isDomesticExit(fastest) || !ServerHealth.isDomesticExit(current)) &&
-            (health.latency(current.key) ?: 0) < (health.latency(fastest.key) ?: 0) * 5 / 4 + 60
+            (health.cost(current.key) ?: 0) < (health.cost(fastest.key) ?: 0) * 5 / 4 + 60
         val chosen = live.firstOrNull { it.key == scoreMatrix.chosen } ?: live.firstOrNull { it.key == scoreMatrix.steady }
             // On a new network nothing is known yet, but its connections go on: it is looked at first.
             ?: srvs.firstOrNull { live.isEmpty() && it.key == scoreMatrix.steady && loadedServerCache.containsKey(it.key) && !health.isDead(it.key) }

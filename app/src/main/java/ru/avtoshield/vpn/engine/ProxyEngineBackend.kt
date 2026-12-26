@@ -26,6 +26,9 @@ interface ProxyEngineBackend {
 
     /** Whether sites answer over QUIC through this server. Takes up to several seconds. */
     fun passesQuic(key: String): Boolean = false
+
+    /** Downloads up to two megabytes through the server: kilobits per second, 0 - nothing came, null - the user is downloading now. */
+    fun measureSpeed(key: String): Int? = 0
     fun removeServer(key: String)
     fun loadedServers(): List<String>
 

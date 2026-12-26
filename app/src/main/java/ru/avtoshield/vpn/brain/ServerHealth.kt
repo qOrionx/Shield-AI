@@ -31,6 +31,48 @@ class ServerHealth(private val okTtlMs: Long = 15 * 60_000L, private val failTtl
         marks[key] = Mark(true, latencyMs, nowMs, pingMs, through = through ?: (old?.through == true))
     }
 
+    private data class Speed(val kbps: Int, val atMs: Long)
+    private val speeds = HashMap<String, HashMap<String, Speed>>()
+
+    /** Speeds belong to a network and are kept when it changes: measuring them again costs traffic. */
+    @Volatile
+    var network = ""
+
+    private fun speeds(nowMs: Long) = speeds[network].orEmpty().filterValues { nowMs - it.atMs < SPEED_TTL_MS }
+
+    /** [kbps] - how fast the server gave a download, 0 - it gave nothing. */
+    @Synchronized
+    fun measured(key: String, kbps: Int, nowMs: Long = System.currentTimeMillis()) {
+        speeds.getOrPut(network) { HashMap() }[key] = Speed(kbps, nowMs)
+        version++
+    }
+
+    @Synchronized
+    fun speed(key: String, nowMs: Long = System.currentTimeMillis()): Int? = speeds(nowMs)[key]?.kbps
+
+    /** From 0 to 1 beside the fastest known; 0 when it has not been measured. */
+    @Synchronized
+    fun quickness(key: String, nowMs: Long = System.currentTimeMillis()): Double {
+        val known = speeds(nowMs)
+        val best = known.values.maxOfOrNull { it.kbps } ?: return 0.0
+        return if (best == 0) 0.0 else (known[key]?.kbps ?: 0).toDouble() / best
+    }
+
+    /**
+     * Milliseconds until a page of a megabyte is here: the answer of the server and the download count together. One that
+     * has not been measured is taken for no better than the slowest known.
+     */
+    @Synchronized
+    fun cost(key: String, latencyMs: Long, nowMs: Long = System.currentTimeMillis()): Long = cost(key, latencyMs, speeds(nowMs))
+
+    private fun cost(key: String, latencyMs: Long, known: Map<String, Speed>): Long {
+        val kbps = known[key]?.kbps ?: known.values.filter { it.kbps > 0 }.minOfOrNull { it.kbps } ?: return latencyMs
+        return latencyMs + 8_000_000L / kbps.coerceAtLeast(100)
+    }
+
+    /** The same for a live server, null for the others. */
+    fun cost(key: String): Long? = latency(key)?.let { cost(key, it) }
+
     /** Another server has just worked through this one. */
     @Synchronized
     fun touch(key: String, nowMs: Long = System.currentTimeMillis()) {
@@ -45,12 +87,15 @@ class ServerHealth(private val okTtlMs: Long = 15 * 60_000L, private val failTtl
     }
 
     /** [ms] is null when the server does not work, [closed] - even its port is closed, [through] - see [ok]. */
-    data class Result(val ms: Long?, val closed: Boolean, val through: Boolean)
+    data class Result(val ms: Long?, val closed: Boolean, val through: Boolean, val kbps: Int = 0)
 
     /** For the screen: the last result of every server in this network. */
     @Synchronized
-    fun results(): Map<String, Result> = marks.mapValues { (_, m) ->
-        Result(if (m.ok) m.pingMs.takeIf { it > 0 } ?: m.latencyMs else null, m.closed, m.through)
+    fun results(): Map<String, Result> {
+        val known = speeds(System.currentTimeMillis())
+        return marks.mapValues { (key, m) ->
+            Result(if (m.ok) m.pingMs.takeIf { it > 0 } ?: m.latencyMs else null, m.closed, m.through, known[key]?.kbps ?: 0)
+        }
     }
 
     @Synchronized
@@ -100,13 +145,22 @@ class ServerHealth(private val okTtlMs: Long = 15 * 60_000L, private val failTtl
         return (listOfNotNull(bridge, otherWay) + live).filter { used.add(it.address) }.ifEmpty { live }.take(count)
     }
 
-    /** Live servers, best first: foreign exits before RU/BY ones, those that open directly, then by latency. */
+    /** Live servers, best first: foreign exits before RU/BY ones, those that open directly, then by [cost]. */
     @Synchronized
-    fun live(servers: List<ServerEntry>, nowMs: Long = System.currentTimeMillis()): List<ServerEntry> =
-        servers.filter { it.supported && isLive(it.key, nowMs) }
-            .sortedWith(compareBy({ isDomesticExit(it) }, { marks[it.key]?.through }, { marks[it.key]?.latencyMs ?: Long.MAX_VALUE }))
+    fun live(servers: List<ServerEntry>, nowMs: Long = System.currentTimeMillis()): List<ServerEntry> {
+        val known = speeds(nowMs)
+        return servers.filter { it.supported && isLive(it.key, nowMs) }
+            .sortedWith(compareBy({ isDomesticExit(it) }, { marks[it.key]?.through }, { s -> marks[s.key]?.let { cost(s.key, it.latencyMs, known) } ?: Long.MAX_VALUE }))
+    }
 
     companion object {
+        private const val SPEED_TTL_MS = 6 * 3600_000L
+
+        fun speedWords(kbps: Int): String {
+            val m = kbps / 1000.0
+            return (if (m < 9.95) String.format(java.util.Locale.US, "%.1f", m).replace('.', ',') else Math.round(m).toString()) + " Мбит/с"
+        }
+
         /** RU/BY exits open Google but not services that are blocked in or for these countries. */
         fun isDomesticExit(s: ServerEntry): Boolean =
             s.label.contains("\uD83C\uDDF7\uD83C\uDDFA") || s.label.contains("\uD83C\uDDE7\uD83C\uDDFE")
@@ -139,9 +193,11 @@ class ServerHealth(private val okTtlMs: Long = 15 * 60_000L, private val failTtl
                 ServerTag.BRIDGE in s.tags -> 1
                 else -> 2
             }
+            // Servers are checked at the same time as they are sorted: a mark that changes halfway breaks the sorting.
+            val dead = servers.mapNotNullTo(HashSet()) { s -> s.key.takeIf(isDead) }
             // 0 - worked here last time, 1 - ordinary, 2 - the subscription has ended, 3 - has just failed.
             fun group(s: ServerEntry) = when {
-                isDead(s.key) -> 3
+                s.key in dead -> 3
                 s.key in first -> 0
                 s.subscriptionId in expired -> 2
                 else -> 1

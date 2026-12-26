@@ -189,7 +189,7 @@ fun ServersScreen(vm: MainViewModel) {
                                     Text(when {
                                         checking == s.key -> "Проверяю…"
                                         result == null -> if (online) "Ещё не проверен" else "Для проверки включите VPN"
-                                        ms != null -> "$ms мс" + if (result.through) " · через другой сервер" else ""
+                                        ms != null -> "$ms мс" + (if (result.kbps > 0) " · " + ru.avtoshield.vpn.brain.ServerHealth.speedWords(result.kbps) else "") + if (result.through) " · через другой сервер" else ""
                                         result.closed -> "Адрес закрыт в этой сети"
                                         else -> "Не отвечает в этой сети"
                                     }, Modifier.weight(1f), color = if (result == null || checking == s.key) TextSecondary else if (ms == null) Rose else Emerald, fontSize = 12.sp)

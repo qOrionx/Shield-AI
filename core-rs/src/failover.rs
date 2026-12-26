@@ -493,6 +493,7 @@ impl Stack {
         host: &str,
         target: &Target,
         hello: &[u8],
+        past_inspection: Option<crate::dpi::Strategy>,
         keys: &[String],
     ) -> Result<Opened, String> {
         type Attempt<'a> = Option<BoxFuture<'a, Result<Opened, String>>>;
@@ -505,9 +506,12 @@ impl Stack {
         let past_server = || -> BoxFuture<'_, _> {
             Box::pin(async move {
                 let opened = timeout(RACE_TIMEOUT, async {
-                    let stream = net::dial_tcp(addr, Duration::from_secs(8)).await.map_err(|e| describe(&e))?;
+                    let mut stream = net::dial_tcp(addr, Duration::from_secs(8)).await.map_err(|e| describe(&e))?;
+                    if let Some(strategy) = past_inspection {
+                        crate::dpi::send_first(&mut stream, hello, strategy).await.map_err(|e| describe(&e))?;
+                    }
                     let mut stream: BoxedTransportStream = Box::new(stream);
-                    let first = ask(&mut stream, hello).await?;
+                    let first = ask(&mut stream, if past_inspection.is_some() { &[] } else { hello }).await?;
                     Ok(Opened { key: String::new(), stream, first })
                 });
                 opened.await.unwrap_or_else(|_| Err("timeout: the site is silent".to_owned()))

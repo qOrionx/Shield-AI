@@ -26,6 +26,10 @@ const REGION_BLOCKED: [&str; 10] = [
     "this service is not available in your region",
 ];
 const HEAD_MAX: usize = 64 * 1024;
+const SPEED_GREETING: Duration = Duration::from_secs(4);
+const SPEED_WARM: Duration = Duration::from_millis(300);
+/// Less than this in all the time is not a speed but a server that does not work.
+const SPEED_LEAST: usize = 32 * 1024;
 
 pub async fn tls(tls: &TlsConnector, stream: BoxedTransportStream, host: &str) -> Result<BoxedTransportStream, String> {
     let config = TlsClientConfig {
@@ -155,6 +159,39 @@ fn unchunk(mut raw: &[u8]) -> (Vec<u8>, bool) {
     }
 }
 
+/// A connection gathers speed at first; that part is counted apart.
+#[derive(Default)]
+struct Meter {
+    total: usize,
+    start: Option<Instant>,
+    warm: Option<(usize, Instant)>,
+    last: Option<Instant>,
+}
+
+impl Meter {
+    fn add(&mut self, n: usize, now: Instant) {
+        let start = *self.start.get_or_insert(now);
+        self.total += n;
+        self.last = Some(now);
+        if self.warm.is_none() && now - start >= SPEED_WARM {
+            self.warm = Some((self.total, now));
+        }
+    }
+
+    fn speed(&self) -> Option<u64> {
+        let (start, last) = (self.start?, self.last?);
+        if self.total < SPEED_LEAST {
+            return None;
+        }
+        // Without a good stretch after the warm-up the whole is counted.
+        let (bytes, took) = match self.warm {
+            Some((before, at)) if last - at >= SPEED_WARM => (self.total - before, last - at),
+            _ => (self.total, last - start),
+        };
+        Some((bytes as f64 * 8.0 / 1000.0 / took.as_secs_f64().max(0.01)) as u64)
+    }
+}
+
 pub struct Ways<'a> {
     pub engine: Option<&'a Engine>,
     pub store: &'a Store,
@@ -260,6 +297,62 @@ impl Ways<'_> {
         let mut body = if chunked { whole } else { raw };
         body.truncate(max.min(length));
         Ok((head, body, rtt))
+    }
+
+    /// How fast a server gives what is downloaded, in kilobits per second; None - nothing could be downloaded. Stops at
+    /// `max` bytes or after `limit`: the traffic of the user costs money.
+    pub async fn speed(&self, key: &str, urls: &[String], max: usize, limit: Duration) -> Option<u64> {
+        let ask = json!({"mode": "VPN", "serverKey": key});
+        for url in urls.iter().filter_map(|url| Url::parse(url)) {
+            let mut got = Meter::default();
+            let _ = timeout(limit + SPEED_GREETING, self.download(&ask, &url, max, limit, &mut got)).await;
+            if let Some(speed) = got.speed() {
+                return Some(speed);
+            }
+        }
+        None
+    }
+
+    async fn download(&self, ask: &Value, url: &Url, max: usize, limit: Duration, got: &mut Meter) -> Result<(), String> {
+        let mut stream = self.dial(ask, url, SPEED_GREETING).await?;
+        if url.https {
+            stream = tls(self.tls, stream, &url.host).await?;
+        }
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            url.path,
+            url.place()
+        );
+        stream.write_all(request.as_bytes()).await.map_err(|e| describe(&e))?;
+        stream.flush().await.map_err(|e| describe(&e))?;
+        let mut head = Vec::with_capacity(4096);
+        let end = loop {
+            if !matches!(stream.read_buf(&mut head).await, Ok(1..)) || head.len() > HEAD_MAX {
+                return Err("malformed HTTP response".to_owned());
+            }
+            if let Some(end) = head_end(&head) {
+                break end;
+            }
+        };
+        // "Too many requests" is an answer too, but its few bytes measure nothing.
+        if Head::parse(&String::from_utf8_lossy(&head[..end])).is_none_or(|head| head.status != 200) {
+            return Err("refused".to_owned());
+        }
+        let start = Instant::now();
+        got.add(head.len() - end, start);
+        let mut buf = vec![0; 64 * 1024];
+        while got.total < max && start.elapsed() < limit {
+            let left = limit.saturating_sub(start.elapsed());
+            match timeout(left, stream.read(&mut buf)).await {
+                Ok(Ok(n @ 1..)) => got.add(n, Instant::now()),
+                Ok(_) => break,
+                Err(_) => {
+                    got.last = Some(Instant::now());
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// An HTTP(S) probe: whether the site opens, how fast, and whether it refuses the country.
@@ -379,5 +472,43 @@ mod tests {
         let none = ways.probe(&json!({"mode": "VPN", "serverKey": "x", "url": "https://a/"})).await;
         assert_eq!(none["ok"], false);
         assert_eq!(open_ports(&resolver, vec![("127.0.0.1".into(), 1)], Duration::from_secs(1)).await, [-1]);
+    }
+
+    #[tokio::test]
+    async fn the_speed_of_a_download() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut asked = vec![0; 2048];
+                    let n = stream.read(&mut asked).await.unwrap();
+                    if asked[..n].starts_with(b"GET /busy") {
+                        let _ = stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\n\r\nwait").await;
+                        return;
+                    }
+                    let slow = asked[..n].starts_with(b"GET /slow");
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+                    let mut tick = tokio::time::interval(Duration::from_millis(20));
+                    loop {
+                        tick.tick().await;
+                        if stream.write_all(&vec![1; if slow { 100 } else { 20_000 }]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let (store, resolver) = (Store::default(), Resolver::default());
+        let tls = TlsConnector::system().unwrap();
+        let ways = Ways { engine: None, store: &store, resolver: &resolver, tls: &tls, network: "" };
+        let urls = |paths: &[&str]| paths.iter().map(|path| format!("http://127.0.0.1:{port}/{path}")).collect::<Vec<_>>();
+        let second = Duration::from_secs(1);
+        let speed = ways.speed("direct", &urls(&["busy", "file"]), 5_000_000, second).await.unwrap();
+        assert!((6000..10_000).contains(&speed), "a megabyte in a second: {speed}");
+        let start = Instant::now();
+        ways.speed("direct", &urls(&["file"]), 200_000, second).await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(600), "no more is taken than allowed");
+        assert_eq!(ways.speed("direct", &urls(&["slow", "busy"]), 5_000_000, second).await, None);
     }
 }

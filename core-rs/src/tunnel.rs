@@ -12,6 +12,12 @@ use xray_transport::TransportDialer;
 use crate::net::{describe, Resolver};
 use crate::stack::{Host, Stack};
 
+/// macOS puts the protocol family before every packet.
+#[cfg(target_os = "macos")]
+const PACKETS: TunFdPacketFormat = TunFdPacketFormat::DarwinUtun;
+#[cfg(not(target_os = "macos"))]
+const PACKETS: TunFdPacketFormat = TunFdPacketFormat::RawIp;
+
 pub struct Tunnel {
     pub stack: Arc<Stack>,
     pub core: Core,
@@ -43,7 +49,7 @@ impl Tunnel {
         core.start().await.map_err(|e| describe(&e))?;
         let fd = match fd {
             Some(fd) => {
-                let config = TunFdConfig::new(fd, TunFdPacketFormat::RawIp, TunFdClosePolicy::Borrowed);
+                let config = TunFdConfig::new(fd, PACKETS, TunFdClosePolicy::Borrowed);
                 Some(TunFdRuntime::start(config, core.tun_handle()).map_err(|e| describe(&e))?)
             }
             None => None,

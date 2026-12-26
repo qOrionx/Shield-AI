@@ -4,6 +4,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.contentOrNull
@@ -135,6 +136,20 @@ class GoCoreNative : ProxyEngineBackend {
 
     override fun passesQuic(key: String): Boolean =
         exec("quic_passes", buildJsonObject { put("key", key) }).getOrNull()?.jsonObject?.get("passes")?.jsonPrimitive?.booleanOrNull == true
+
+    override fun measureSpeed(key: String): Int? {
+        val data = exec("speed", buildJsonObject {
+            put("key", key)
+            put("maxBytes", 2_000_000)
+            put("millis", 2000)
+            put("urls", buildJsonArray {
+                add(kotlinx.serialization.json.JsonPrimitive("https://speed.cloudflare.com/__down?bytes=2000000"))
+                add(kotlinx.serialization.json.JsonPrimitive("https://dl.google.com/android/repository/platform-tools-latest-linux.zip"))
+            })
+        }).getOrNull() as? JsonObject ?: return 0
+        if (data["busy"]?.jsonPrimitive?.booleanOrNull == true) return null
+        return data["kbps"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0
+    }
 
     override fun upsertServer(key: String, outboundJson: String): Result<Unit> {
         val obElem = try {

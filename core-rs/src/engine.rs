@@ -152,12 +152,12 @@ impl Engine {
                 let exit = Arc::new(Exit { key: key.to_owned(), core: OnceLock::new() });
                 let relay = Relay::start(ways.clone(), exit.clone()).map_err(|e| e.to_string())?;
                 lead_to(&mut outbound, relay.port);
-                let core = Arc::new(self.core(tolerant(&outbound)?)?);
+                let core = Arc::new(self.core(tolerant(&outbound)?, true)?);
                 let _ = exit.core.set(Arc::downgrade(&core));
                 Loaded { core, exit: Some(exit), relay: Some(relay), ways: Mutex::new(ways) }
             }
             None => Loaded {
-                core: Arc::new(self.core(tolerant(outbound)?)?),
+                core: Arc::new(self.core(tolerant(outbound)?, false)?),
                 exit: None,
                 relay: None,
                 ways: Mutex::default(),
@@ -203,7 +203,7 @@ impl Engine {
                 continue;
             }
             let path: Arc<dyn Path> = if way["outbound"].is_object() {
-                match tolerant(&way["outbound"]).and_then(|config| self.core(config)) {
+                match tolerant(&way["outbound"]).and_then(|config| self.core(config, false)) {
                     Ok(core) => Arc::new(Through { core: Arc::new(core), target: at.clone() }),
                     Err(error) => {
                         refused = Some(error);
@@ -225,11 +225,18 @@ impl Engine {
         }
     }
 
-    fn core(&self, config: CoreConfig) -> Result<Core, String> {
+    /// `inside` - the server is led to a port of this device. On macOS a protected socket is tied to the network card
+    /// and cannot get there.
+    fn core(&self, config: CoreConfig, inside: bool) -> Result<Core, String> {
+        let dialer = if cfg!(target_os = "macos") && inside {
+            Arc::new(TransportDialer::system().map_err(|e| describe(&e))?)
+        } else {
+            self.dialer.clone()
+        };
         Core::with_runtime_dependencies_and_tun_options(
             config,
             self.resolver.clone(),
-            self.dialer.clone(),
+            dialer,
             TunRuntimeOptions::with_profile(TunRuntimeProfile::LowMemory),
         )
         .map_err(|e| describe(&e))

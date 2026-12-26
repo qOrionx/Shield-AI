@@ -32,7 +32,7 @@ const STALL_AFTER: Duration = Duration::from_secs(8);
 /// Several datagrams without an answer for that long go another way.
 const UDP_SILENT: Duration = Duration::from_secs(4);
 const UDP_SILENT_AFTER: u64 = 3;
-/// Closed by the application before the site had time to answer.
+/// A connection closed by the application sooner than this proves nothing by its silence.
 const LEFT_EARLY: Duration = Duration::from_secs(2);
 /// Connecting without a server when there is another way too.
 const DIRECT_WAIT: Duration = Duration::from_secs(4);
@@ -95,6 +95,8 @@ pub struct Event {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
     pub ts: u64,
+    #[serde(skip)]
+    pub began: Option<Instant>,
 }
 
 impl Event {
@@ -118,6 +120,8 @@ pub struct Stack {
     /// Sites that do not answer over QUIC.
     quic_dead: Mutex<HashMap<IpAddr, Instant>>,
     quic_refused: Mutex<HashMap<(SocketAddr, SocketAddr), Instant>>,
+    /// Sites the application already knows to be open, and the way they went.
+    told: Mutex<HashMap<(String, String), String>>,
     pub paths: Mutex<Paths>,
     ways: Mutex<Ways>,
     flows: Mutex<HashMap<u64, Flow>>,
@@ -144,6 +148,7 @@ impl Stack {
             kept_awake: Mutex::default(),
             quic_dead: Mutex::default(),
             quic_refused: Mutex::default(),
+            told: Mutex::default(),
             paths: Mutex::default(),
             ways: Mutex::default(),
             flows: Mutex::default(),
@@ -256,8 +261,31 @@ impl Stack {
             self.guest_event(&cfg, &event);
             return;
         }
+        if !matches!(event.outcome, "ok" | "open") && !event.domain.is_empty() {
+            self.told.lock().unwrap().remove(&(event.pkg.clone(), event.domain.clone()));
+        }
         event.ts = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let _ = self.events.try_send(event);
+    }
+
+    /// A connection is reported when it ends, and a page may stay open for hours. So the first answer of a site is told
+    /// at once, but only when that is news: the site is new, has just failed or goes another way.
+    fn answered(&self, event: &Event) {
+        if event.domain.is_empty() || !self.config().guests.is_empty() {
+            return;
+        }
+        {
+            let mut told = self.told.lock().unwrap();
+            let site = (event.pkg.clone(), event.domain.clone());
+            if told.get(&site) == Some(&event.route) {
+                return;
+            }
+            if told.len() >= 4096 {
+                told.clear();
+            }
+            told.insert(site, event.route.clone());
+        }
+        self.emit(Event { outcome: "open", ..event.clone() });
     }
 
     /// A guest has no application to pick a server, so three failures in a row take the next one.
@@ -379,23 +407,43 @@ impl Stack {
                 key.clone_from(&keys[0]);
                 self.open_raced(&keys, &target, hello).await
             }
-            Kind::Bypass => {
-                strategy = self.strategy(&route, &domain, &cfg);
-                self.bypass(flow.destination, dpi::find(&strategy), &first).await
-            }
             _ => {
+                let bypass = route.kind == Kind::Bypass;
+                if bypass {
+                    strategy = self.strategy(&route, &domain, &cfg);
+                }
+                let way = bypass.then(|| dpi::find(&strategy));
                 let addr = self.direct_addr(flow.destination, &domain, &cfg).await;
                 let hedge = !route.pinned
                     && cfg.guests.is_empty()
                     && self.servers.is_some()
                     && !matches!(cfg.server.as_str(), "" | "direct" | "block");
-                match hello.filter(|_| hedge) {
-                    Some(hello) => {
+                match (hello.filter(|_| hedge), way) {
+                    (Some(hello), _) => {
                         let host = if domain.is_empty() { ip.to_string() } else { domain.clone() };
                         let keys = self.candidates(&cfg.server, false);
-                        self.open_direct(addr, &host, &target, hello, &keys).await
+                        let tried = self.direct_ok(&host);
+                        let opened = self.open_direct(addr, &host, &target, hello, way, &keys).await;
+                        if bypass && tried && opened.as_ref().is_ok_and(|opened| !opened.key.is_empty()) {
+                            // The site has opened through a server, but the application must know that the way past
+                            // inspection did not work: it looks for another one.
+                            self.emit(Event {
+                                pkg: pkg.clone(),
+                                domain: domain.clone(),
+                                dst_ip: ip.to_string(),
+                                dst_port: port,
+                                proto: "tcp",
+                                route: route.kind.label().to_owned(),
+                                strategy: strategy.clone(),
+                                outcome: "timeout",
+                                error: "opened through a server".to_owned(),
+                                ..Event::default()
+                            });
+                        }
+                        opened
                     }
-                    None => net::dial_tcp(addr, Duration::from_secs(8))
+                    (None, Some(way)) => self.bypass(addr, way, &first).await,
+                    (None, None) => net::dial_tcp(addr, Duration::from_secs(8))
                         .await
                         .map(|stream| Opened { key: String::new(), stream: Box::new(stream), first: Vec::new() })
                         .map_err(|e| describe(&e)),
@@ -420,6 +468,7 @@ impl Stack {
             route: label,
             strategy,
             latency_ms: latency,
+            began: Some(start),
             ..Event::default()
         };
         let Opened { mut stream, first: answer, .. } = match opened {
@@ -664,6 +713,7 @@ impl Stack {
             dst_port: port,
             proto: "udp",
             route: kind.label().to_owned(),
+            began: Some(Instant::now()),
             ..Event::default()
         };
         let mut key = String::new();
@@ -741,6 +791,7 @@ impl Stack {
                     }
                 }
                 if seen.rx.fetch_add(len, Ordering::Relaxed) == 0 {
+                    self.answered(&event);
                     if let Some(place) = &place {
                         self.ways.lock().unwrap().answered(place, &key);
                     }
@@ -823,7 +874,9 @@ impl Stack {
     fn finish(&self, mut event: Event, seen: &Seen) {
         event.tx_bytes = seen.tx.load(Ordering::Relaxed);
         event.rx_bytes = seen.rx.load(Ordering::Relaxed);
-        event.outcome = if event.tx_bytes > 0 && event.rx_bytes == 0 { "blackhole" } else { "ok" };
+        // A page closed before the site had time to answer says nothing about the site.
+        let left = event.began.is_some_and(|began| began.elapsed() < LEFT_EARLY);
+        event.outcome = if event.tx_bytes > 0 && event.rx_bytes == 0 && !left { "blackhole" } else { "ok" };
         self.emit(event);
     }
 }
@@ -886,7 +939,7 @@ async fn report(mut queue: mpsc::Receiver<Event>) {
         let flush = tokio::select! {
             event = queue.recv() => match event {
                 Some(event) => {
-                    let bad = event.outcome != "ok";
+                    let bad = !matches!(event.outcome, "ok" | "open");
                     batch.push(event);
                     if bad && !urgent {
                         urgent = true;
@@ -958,6 +1011,9 @@ impl Relay {
 
     fn got(&self, n: u64) {
         if self.seen.rx.fetch_add(n, Ordering::Relaxed) == 0 {
+            if let Some(event) = &self.event {
+                self.stack.answered(event);
+            }
             if let Some((place, way)) = &self.trial {
                 self.stack.ways.lock().unwrap().answered(place, way);
             }
@@ -977,7 +1033,10 @@ impl Drop for Relay {
             let sure = self.ended || self.since.elapsed() > LEFT_EARLY;
             self.stack.ways.lock().unwrap().silent(&place, &way, sure);
         }
-        if let Some(event) = self.event.take() {
+        if let Some(mut event) = self.event.take() {
+            if self.ended {
+                event.began = None; // it is the other side that has left
+            }
             self.stack.finish(event, &self.seen);
         }
     }

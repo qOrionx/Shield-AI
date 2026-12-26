@@ -421,6 +421,47 @@ async fn an_unreachable_site_goes_through_a_server() {
     assert_eq!(servers.dials.load(Ordering::SeqCst), dials);
 }
 
+#[tokio::test]
+async fn an_open_page_is_told_before_it_is_closed() {
+    let servers = Fake::new(&[("a", Mood::Good), ("b", Mood::Silent)]);
+    let stack = stack(config("a", &[]), &servers);
+    let told = |outcome: &str| ("VPN:a".to_owned(), outcome.to_owned());
+    let mut page = open(&stack, https(), &hello("v-a.page")).await;
+    assert_eq!(who(&mut page).await, "a");
+    assert_eq!(reports("v-a.page").await, [told("open")], "while the page is open");
+    let mut second = open(&stack, https(), &hello("v-a.page")).await;
+    assert_eq!(who(&mut second).await, "a");
+    drop((page, second));
+    assert_eq!(reports("v-a.page").await, [told("open"), told("ok"), told("ok")], "news only once");
+
+    // A tab closed at once is not a failure of the site, a long silence is.
+    let ask = |site: &str| format!("GET / HTTP/1.1\r\nHost: {site}\r\n\r\n").into_bytes();
+    drop(open(&stack, https(), &ask("p-b.left")).await);
+    let waited = open(&stack, https(), &ask("p-b.waited")).await;
+    assert_eq!(reports("p-b.left").await, [("VPN:b".to_owned(), "ok".to_owned())]);
+    drop(waited);
+    assert_eq!(reports("p-b.waited").await, [("VPN:b".to_owned(), "blackhole".to_owned())]);
+}
+
+/// What is opened past inspection has a way back too: no such address here, or silence in answer.
+#[tokio::test]
+async fn a_bypass_that_does_not_work_goes_through_a_server() {
+    let servers = Fake::new(&[("a", Mood::Good)]);
+    let stack = stack(config("a", &[]), &servers);
+    let nowhere = SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 443));
+    let start = Instant::now();
+    assert_eq!(who(&mut open(&stack, nowhere, &hello("s.nowhere")).await).await, "a");
+    let silent = site(false).await;
+    assert_eq!(who(&mut open(&stack, silent, &hello("s.silent")).await).await, "a");
+    assert!(start.elapsed() < Duration::from_millis(6500), "{:?}", start.elapsed());
+    let start = Instant::now();
+    assert_eq!(who(&mut open(&stack, silent, &hello("s.silent")).await).await, "a");
+    assert!(start.elapsed() < Duration::from_millis(500), "the second time at once");
+    assert_eq!(who(&mut open(&stack, site(true).await, &hello("s.open")).await).await, "site");
+    let told = reports("s.silent").await;
+    assert_eq!(told.iter().filter(|(route, _)| route == "DPI_BYPASS").count(), 1, "{told:?}");
+}
+
 /// Sends something large and takes the whole answer.
 async fn exchange(opened: &mut Option<HostTcp>) {
     let stream = &mut opened.as_mut().unwrap().stream;

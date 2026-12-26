@@ -26,6 +26,23 @@ class AppStatisticsTest {
     }
 
     @Test
+    fun oneFailureIsNotABadApplication() {
+        val stats = AppStatistics()
+        stats.modify("a") { AppRuntimeState("a", currentRoute = RouteKind.VPN, currentServerKey = "k") }
+        fun after(vararg events: TelemetryEvent, at: Long = 1000): Boolean {
+            stats.applyBatch(events.toList(), emptySet(), at)
+            return stats.states.value.getValue("a").healthOk
+        }
+        val failure = TelemetryEvent("a", route = "VPN:k", outcome = "timeout")
+        assertTrue(after(failure, failure), "two are not enough")
+        assertTrue(after(failure.copy(outcome = "blackhole", proto = "udp")), "QUIC that does not pass is not a failure")
+        assertTrue(after(failure, at = 100_000), "the old ones are forgotten")
+        assertFalse(after(failure, failure, at = 100_500), "three in a row")
+        assertFalse(after(TelemetryEvent("a", route = "VPN:k", outcome = "ok"), at = 100_600), "closed without an answer proves nothing")
+        assertTrue(after(TelemetryEvent("a", route = "VPN:k", outcome = "open"), at = 100_700), "opened while the page is still open")
+    }
+
+    @Test
     fun monitorBacksOffAndRecoveryRemainsActive() {
         val times = (0..5).map { nextCheckMs(it) }
         assertEquals(listOf(30000L,90000L,180000L,300000L,300000L,300000L), times)

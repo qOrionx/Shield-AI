@@ -31,6 +31,8 @@ class RoutePlanner(
         "cloudflare.com", "amazonaws.com", "akamai.net", "azure.com", "apple.com"
     )
 
+    val sites = SiteServers()
+
     fun markAutoVpnDomain(domain: String, ttlMs: Long = 6 * 3600_000L, nowMs: Long = System.currentTimeMillis()) {
         val raw = domain.lowercase().trimEnd('.').removePrefix("www.")
         if (raw.isBlank() || raw.startsWith("stun.") || raw.startsWith("turn.")) return
@@ -73,6 +75,11 @@ class RoutePlanner(
         // 1. Automatic routes bypass LAN & Tailscale.
         if ((rule == null || rule.mode == AppRuleMode.AUTO) && SeedRules.isLanOrTailscaleIp(dstIp)) {
             return RouteDecision(RouteKind.DIRECT, pinned = true)
+        }
+
+        if (rule == null || rule.mode == AppRuleMode.AUTO || rule.mode == AppRuleMode.FORCE_VPN_AUTO) sites.serverFor(domain, nowMs)?.let { own ->
+            if (!scoreMatrix.health.isDead(own, nowMs) && servers.any { it.key == own && it.supported })
+                return RouteDecision(RouteKind.VPN, serverKey = own)
         }
 
         val whitelist = networkMode == NetworkMode.WHITELIST

@@ -153,6 +153,8 @@ class ScoreMatrix(
             }
             // The user's main wish is a fast server: among live ones speed decides.
             health.latency(s.key, nowMs)?.let { r += 0.40 + max(0.0, 0.60 - it / 2500.0) }
+            // And who answers first is not always who downloads fastest.
+            r += 0.30 * health.quickness(s.key, nowMs)
             if (health.isDead(s.key, nowMs)) r -= 0.80
             if (s.subscriptionId in expired) r -= 1.0
             // Opens nothing that is blocked in Russia: only for want of anything else.

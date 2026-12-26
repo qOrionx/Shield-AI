@@ -193,6 +193,35 @@ impl Runtime {
                 }
                 Value::Null
             }
+            "speed" => {
+                // Beside a download of the user the result would be wrong, and the download slower. Checked before, and
+                // after too: one may have begun meanwhile.
+                let stack = self.stack().await;
+                let used = || stack.as_ref().map_or(0, |stack| stack.traffic().0 + stack.traffic().1);
+                let before = used();
+                if stack.is_some() {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                if used() - before > 150_000 {
+                    return Ok(json!({"busy": true}));
+                }
+                let engine = self.engine().await?;
+                let ways = probe::Ways {
+                    engine: Some(&engine),
+                    store: &self.store,
+                    resolver: &self.resolver,
+                    tls: &self.tls,
+                    network: "",
+                };
+                let max = p["maxBytes"].as_u64().unwrap_or(2_000_000) as usize;
+                let limit = Duration::from_millis(p["millis"].as_u64().unwrap_or(2000));
+                let before = used();
+                let kbps = ways.speed(&text(p, "key"), &list(&p["urls"]), max, limit).await;
+                if used() - before > max as u64 / 8 {
+                    return Ok(json!({"busy": true}));
+                }
+                json!({"kbps": kbps})
+            }
             "probe_url" => {
                 let (engine, network) = {
                     let state = self.state.lock().await;

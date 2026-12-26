@@ -42,6 +42,25 @@ class ServerHunterTest {
     }
 
     @Test
+    fun `a fast download beats an early answer and is remembered for its network`() {
+        val all = listOf(srv("near", "Finland", "1"), srv("fast", "Sweden", "2"), srv("new", "Latvia", "3"))
+        val health = ServerHealth()
+        health.network = "home"
+        health.ok("near", 200); health.ok("fast", 300); health.ok("new", 250)
+        assertEquals(listOf("near", "new", "fast"), health.live(all).map { it.key })
+        health.measured("near", 4_000); health.measured("fast", 40_000)
+        assertEquals(listOf("fast", "near", "new"), health.live(all).map { it.key }, "an unknown one is no better than the slowest known")
+        assertEquals("fast", ScoreMatrix(health = health).bestServer("any.app", all, whitelistMode = false)?.key)
+        health.measured("fast", 0)
+        assertEquals("fast", health.live(all).last().key, "gave nothing")
+        health.network = "mobile"
+        assertEquals("near", health.live(all).first().key, "another network has speeds of its own")
+        health.network = "home"
+        assertEquals(4_000, health.speed("near"))
+        assertEquals("4,2 Мбит/с" to "24 Мбит/с", ServerHealth.speedWords(4_210) to ServerHealth.speedWords(23_600))
+    }
+
+    @Test
     fun `the fastest server is found wherever it stands and a near one behind a slow road is not chosen`() = runTest {
         val all = (1..400).map { srv("n$it", "Germany $it", "10.0.${it / 200}.${it % 200}") } + srv("ru", "🇷🇺 Москва", "10.9.9.9")
         val connect = all.associate { (it.address to it.port) to 100L + it.key.hashCode().mod(300) }.toMutableMap()
