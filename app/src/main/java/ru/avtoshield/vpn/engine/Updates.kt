@@ -106,7 +106,7 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
         _state.update { it.copy(checking = true) }
         scope.launch {
             try {
-                val found = fetch(LATEST)?.let(Release::parse)
+                val found = SOURCES.firstNotNullOfOrNull { fetch(it)?.let(Release::parse) }
                 if (found == null) {
                     if (manual) _state.update { it.copy(error = "Не удалось проверить обновления. Попробуйте позже.") }
                     return@launch
@@ -267,7 +267,14 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
         _state.update { it.copy(progress = null, installing = false, error = message.orEmpty(), asked = message == null) }
 
     companion object {
-        private const val LATEST = "https://api.github.com/repos/qOrionx/Shield-AI/releases/latest"
+        /**
+         * The same words in both. The interface of GitHub answers one address 60 times an hour, and behind a server there
+         * are many people, so a plain file of the release is asked first. See tools/release.sh.
+         */
+        private val SOURCES = listOf(
+            "https://github.com/qOrionx/Shield-AI/releases/latest/download/update.json",
+            "https://api.github.com/repos/qOrionx/Shield-AI/releases/latest"
+        )
         private const val CHANNEL = "updates"
         private const val NOTIFICATION = 77
         private const val HOUR = 3600_000L
