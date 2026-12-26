@@ -148,6 +148,6 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         (application as AvtoShieldApp).brain.retryEmptySubscriptions()
         vm.refreshInstalledApps()
-        (application as AvtoShieldApp).updates.check()
+        (application as AvtoShieldApp).updates.run { check(); goOn() }
     }
 }

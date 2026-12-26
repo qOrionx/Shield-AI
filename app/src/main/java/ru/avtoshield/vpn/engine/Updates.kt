@@ -105,7 +105,9 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
         if (!busy.compareAndSet(false, true)) return
         _state.update { it.copy(checking = true) }
         scope.launch {
+            var resume = false
             try {
+                clean()
                 val found = SOURCES.firstNotNullOfOrNull { fetch(it)?.let(Release::parse) }
                 if (found == null) {
                     if (manual) _state.update { it.copy(error = "Не удалось проверить обновления. Попробуйте позже.") }
@@ -114,6 +116,7 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
                 prefs.edit().putLong("at", now).apply()
                 val newer = found.takeIf { Release.isNewer(it.version, BuildConfig.VERSION_NAME) }
                 _state.update { it.copy(found = newer, checkedAt = now, error = "") }
+                resume = !behind
                 if (newer != null && behind && prefs.getString("told", "") != newer.version) {
                     prefs.edit().putString("told", newer.version).apply()
                     tell(newer)
@@ -122,6 +125,7 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
                 _state.update { it.copy(checking = false) }
                 busy.set(false)
             }
+            if (resume) goOn()
         }
     }
 
@@ -152,6 +156,32 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
     }
 
     fun install() {
+        if (!context.packageManager.canRequestPackageInstalls()) prefs.edit().putLong("wanted", System.currentTimeMillis()).apply()
+        begin()
+    }
+
+    /**
+     * The first time the system asks whether this application may install others and drops the installation. The user has
+     * pressed "update" and given the permission, so it goes on without another press.
+     */
+    fun goOn() {
+        val state = _state.value
+        if (!supported || state.found == null || state.progress != null) return
+        if (System.currentTimeMillis() - prefs.getLong("wanted", 0L) !in 0 until RESUME || !context.packageManager.canRequestPackageInstalls()) return
+        prefs.edit().remove("wanted").apply()
+        begin()
+    }
+
+    /** The file is of no use once the system has its own copy; one could also be left by a version that did not clean up. */
+    private fun clean() {
+        prefs.getLong("download", -1L).takeIf { it >= 0 }?.let { id ->
+            runCatching { context.getSystemService(DownloadManager::class.java).remove(id) }
+            prefs.edit().remove("download").apply()
+        }
+        context.getExternalFilesDir("updates")?.listFiles()?.forEach { it.delete() }
+    }
+
+    private fun begin() {
         val release = _state.value.found ?: return
         if (!busy.compareAndSet(false, true)) return
         _state.update { it.copy(progress = 0f, error = "", asked = false) }
@@ -166,6 +196,7 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
             } catch (_: Exception) {
                 _state.update { it.copy(progress = null, installing = false, error = "Не удалось обновить. Попробуйте ещё раз.") }
             } finally {
+                clean()
                 busy.set(false)
             }
         }
@@ -176,8 +207,7 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
     private suspend fun download(release: Release): File {
         val folder = context.getExternalFilesDir("updates") ?: throw UpdateError("Нет места для загрузки.")
         val manager = context.getSystemService(DownloadManager::class.java)
-        prefs.getLong("download", -1L).takeIf { it >= 0 }?.let(manager::remove)
-        folder.listFiles()?.forEach { it.delete() }
+        clean()
         val file = File(folder, "${release.version.filter { it.isLetterOrDigit() || it in ".-" }}.apk")
         val id = manager.enqueue(
             DownloadManager.Request(Uri.parse(release.url)).setTitle("Щит AI ${release.version}")
@@ -263,8 +293,10 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
     }
 
     /** [message] is null when the user has simply refused. */
-    internal fun finished(message: String?) =
+    internal fun finished(message: String?) {
         _state.update { it.copy(progress = null, installing = false, error = message.orEmpty(), asked = message == null) }
+        if (message == null) goOn()
+    }
 
     companion object {
         /**
@@ -280,6 +312,7 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
         private const val HOUR = 3600_000L
         private const val DAY = 24 * HOUR
         private const val STUCK = 90_000L
+        private const val RESUME = 10 * 60_000L
     }
 }
 
