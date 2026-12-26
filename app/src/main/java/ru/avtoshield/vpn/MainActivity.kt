@@ -48,16 +48,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
+        if (intent.action != android.content.Intent.ACTION_SEND) (application as AvtoShieldApp).updates.opened()
         takeShared(intent)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         takeShared(intent)
+        if (savedInstanceState == null) (application as AvtoShieldApp).updates.opened()
 
         setContent {
             AvtoShieldTheme {
                 ru.avtoshield.vpn.ui.OfferDialog(vm)
+                ru.avtoshield.vpn.ui.UpdateDialog((application as AvtoShieldApp).updates)
                 var tab by rememberSaveable { mutableIntStateOf(0) }
 
                 val vpnPermissionLauncher = rememberLauncherForActivityResult(
@@ -145,5 +148,6 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         (application as AvtoShieldApp).brain.retryEmptySubscriptions()
         vm.refreshInstalledApps()
+        (application as AvtoShieldApp).updates.check()
     }
 }

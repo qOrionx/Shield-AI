@@ -389,6 +389,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
                 stable = if (current == last && mode == app.brain.networkMode.value) (stable + 1).coerceAtMost(3) else 0
                 last = current
                 updateNotification()
+                app.updates.check(behind = true)
                 if (android.os.SystemClock.elapsedRealtime() >= refreshAt) {
                     refreshAt = android.os.SystemClock.elapsedRealtime() + 30 * 60_000L
                     for (sub in app.brain.subscriptions.value) {

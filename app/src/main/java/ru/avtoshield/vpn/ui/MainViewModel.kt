@@ -48,6 +48,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val checking = MutableStateFlow<String?>(null)
     private val changes = Dispatchers.IO.limitedParallelism(1)
     val sharing = app.sharing.info
+    val updates = app.updates
     val modem = app.modem.state
 
     fun refreshModem() = viewModelScope.launch(Dispatchers.IO) {

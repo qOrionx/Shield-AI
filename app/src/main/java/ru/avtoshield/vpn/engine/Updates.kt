@@ -1,0 +1,299 @@
+package ru.avtoshield.vpn.engine
+
+import android.app.DownloadManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import ru.avtoshield.vpn.BuildConfig
+import ru.avtoshield.vpn.MainActivity
+import ru.avtoshield.vpn.R
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** What GitHub says about the latest release. */
+data class Release(val version: String, val notes: String, val url: String, val size: Long, val sha256: String) {
+    companion object {
+        const val FILE = "Shield-AI.apk"
+
+        /** Null when there is no release with an application in it. */
+        fun parse(json: String): Release? = runCatching {
+            val root = Json.parseToJsonElement(json).jsonObject
+            fun text(name: String) = root[name]?.jsonPrimitive?.content.orEmpty()
+            val file = root.getValue("assets").jsonArray.map { it.jsonObject }
+                .first { it["name"]?.jsonPrimitive?.content == FILE }
+            val url = file.getValue("browser_download_url").jsonPrimitive.content
+            require(url.startsWith("https://github.com/"))
+            val digest = file["digest"]?.jsonPrimitive?.content.orEmpty()
+            Release(
+                version = text("tag_name").removePrefix("v").ifBlank { error("no version") },
+                notes = readable(text("body")),
+                url = url,
+                size = file["size"]?.jsonPrimitive?.longOrNull ?: 0L,
+                sha256 = digest.takeIf { it.startsWith("sha256:") }?.removePrefix("sha256:").orEmpty().lowercase()
+            )
+        }.getOrNull()
+
+        /** Release notes are written for the site: headings, stars and links are of no use in a small window. */
+        internal fun readable(markdown: String): String = markdown.lines()
+            .map { line ->
+                line.trim().replace(Regex("""\[([^]]*)]\([^)]*\)"""), "$1").replace("**", "").replace("`", "")
+                    .replace(Regex("""^#+\s*"""), "").replace(Regex("""^[-*]\s+"""), "• ")
+            }
+            .filterNot { it.startsWith("<") || it.startsWith("|") }
+            .joinToString("\n").replace(Regex("\n{3,}"), "\n\n").trim()
+
+        /** 0.10.0 is newer than 0.9.1, and 0.3.0 is newer than 0.3.0-beta. */
+        fun isNewer(found: String, installed: String): Boolean {
+            fun parts(version: String) = version.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
+            val (a, b) = parts(found) to parts(installed)
+            for (i in 0 until maxOf(a.size, b.size)) {
+                val order = (a.getOrElse(i) { 0 }).compareTo(b.getOrElse(i) { 0 })
+                if (order != 0) return order > 0
+            }
+            return '-' !in found && '-' in installed
+        }
+    }
+}
+
+/**
+ * New versions from GitHub. The file is taken by the download manager of the system: it goes through the shield like
+ * any other application and survives a break. Only a file signed with our own key is installed.
+ */
+class Updates(private val context: Context, private val fetch: (String) -> String?) {
+
+    /** [progress] is null until the download begins; [asked] - the user has already answered in this visit. */
+    data class State(
+        val found: Release? = null, val progress: Float? = null, val installing: Boolean = false,
+        val error: String = "", val asked: Boolean = false, val checking: Boolean = false, val checkedAt: Long = 0L
+    )
+
+    private val _state = MutableStateFlow(State())
+    val state = _state.asStateFlow()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val busy = AtomicBoolean()
+    private val prefs by lazy { context.getSharedPreferences("updates", Context.MODE_PRIVATE) }
+
+    /** Other builds are signed with other keys and cannot be replaced by the file from GitHub. */
+    val supported = BuildConfig.UPDATES
+
+    /** [manual] - by the button. Otherwise at most once an hour in the application and once a day behind it. */
+    fun check(manual: Boolean = false, behind: Boolean = false) {
+        if (!supported) return
+        val now = System.currentTimeMillis()
+        val every = if (behind) DAY else HOUR
+        if (manual) _state.update { it.copy(asked = false, error = "") }
+        else if (now - prefs.getLong("at", 0L) in 0 until every && (behind || _state.value.found != null || _state.value.checkedAt > 0)) return
+        if (!busy.compareAndSet(false, true)) return
+        _state.update { it.copy(checking = true) }
+        scope.launch {
+            try {
+                val found = fetch(LATEST)?.let(Release::parse)
+                if (found == null) {
+                    if (manual) _state.update { it.copy(error = "Не удалось проверить обновления. Попробуйте позже.") }
+                    return@launch
+                }
+                prefs.edit().putLong("at", now).apply()
+                val newer = found.takeIf { Release.isNewer(it.version, BuildConfig.VERSION_NAME) }
+                _state.update { it.copy(found = newer, checkedAt = now, error = "") }
+                if (newer != null && behind && prefs.getString("told", "") != newer.version) {
+                    prefs.edit().putString("told", newer.version).apply()
+                    tell(newer)
+                }
+            } finally {
+                _state.update { it.copy(checking = false) }
+                busy.set(false)
+            }
+        }
+    }
+
+    fun later() = _state.update { it.copy(asked = true, error = "") }
+
+    /** The application is opened again: what was put off may be offered once more. */
+    fun opened() {
+        _state.update { it.copy(asked = false) }
+        check()
+    }
+
+    private fun tell(release: Release) {
+        val notifications = context.getSystemService(NotificationManager::class.java)
+        notifications.createNotificationChannel(
+            NotificationChannel(CHANNEL, "Обновления", NotificationManager.IMPORTANCE_DEFAULT)
+        )
+        val open = PendingIntent.getActivity(
+            context, 7, Intent(context, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        notifications.notify(
+            NOTIFICATION, NotificationCompat.Builder(context, CHANNEL)
+                .setSmallIcon(R.drawable.ic_shield_tile)
+                .setContentTitle("Найдена новая версия ${release.version}")
+                .setContentText("Нажмите, чтобы обновить Щит AI")
+                .setContentIntent(open).setAutoCancel(true).build()
+        )
+    }
+
+    fun install() {
+        val release = _state.value.found ?: return
+        if (!busy.compareAndSet(false, true)) return
+        _state.update { it.copy(progress = 0f, error = "", asked = false) }
+        scope.launch {
+            try {
+                val file = download(release)
+                _state.update { it.copy(progress = 1f, installing = true) }
+                verify(file, release)
+                hand(file)
+            } catch (e: UpdateError) {
+                _state.update { it.copy(progress = null, installing = false, error = e.message.orEmpty()) }
+            } catch (_: Exception) {
+                _state.update { it.copy(progress = null, installing = false, error = "Не удалось обновить. Попробуйте ещё раз.") }
+            } finally {
+                busy.set(false)
+            }
+        }
+    }
+
+    private class UpdateError(message: String) : Exception(message)
+
+    private suspend fun download(release: Release): File {
+        val folder = context.getExternalFilesDir("updates") ?: throw UpdateError("Нет места для загрузки.")
+        val manager = context.getSystemService(DownloadManager::class.java)
+        prefs.getLong("download", -1L).takeIf { it >= 0 }?.let(manager::remove)
+        folder.listFiles()?.forEach { it.delete() }
+        val file = File(folder, "${release.version.filter { it.isLetterOrDigit() || it in ".-" }}.apk")
+        val id = manager.enqueue(
+            DownloadManager.Request(Uri.parse(release.url)).setTitle("Щит AI ${release.version}")
+                .setMimeType("application/vnd.android.package-archive")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
+                .setDestinationUri(Uri.fromFile(file))
+        )
+        prefs.edit().putLong("download", id).apply()
+        var moved = System.currentTimeMillis()
+        var before = -1L
+        while (true) {
+            delay(400)
+            val (status, done, total) = manager.query(DownloadManager.Query().setFilterById(id)).use { row ->
+                if (!row.moveToFirst()) throw UpdateError("Загрузка отменена.")
+                fun number(name: String) = row.getLong(row.getColumnIndexOrThrow(name))
+                Triple(number(DownloadManager.COLUMN_STATUS).toInt(), number(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR),
+                    number(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+            }
+            if (done != before) { before = done; moved = System.currentTimeMillis() }
+            val size = if (total > 0) total else release.size
+            _state.update { it.copy(progress = if (size > 0) (done.toFloat() / size).coerceIn(0f, 1f) else 0f) }
+            when {
+                status == DownloadManager.STATUS_SUCCESSFUL -> return file
+                status == DownloadManager.STATUS_FAILED -> throw UpdateError("Не удалось скачать. Попробуйте ещё раз.")
+                System.currentTimeMillis() - moved > STUCK -> {
+                    manager.remove(id)
+                    throw UpdateError("Загрузка остановилась. Проверьте интернет и попробуйте ещё раз.")
+                }
+            }
+        }
+    }
+
+    private fun verify(file: File, release: Release) {
+        val wrong = UpdateError("Файл повреждён или подписан не нами, установка отменена.")
+        if (release.sha256.isNotBlank() && sha256(file) != release.sha256) throw wrong
+        val packages = context.packageManager
+        @Suppress("DEPRECATION")
+        val found = packages.getPackageArchiveInfo(file.path, PackageManager.GET_SIGNING_CERTIFICATES) ?: throw wrong
+        @Suppress("DEPRECATION")
+        val own = packages.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+        fun keys(info: android.content.pm.PackageInfo) = info.signingInfo?.apkContentsSigners.orEmpty().map { it.toCharsString() }.toSet()
+        if (found.packageName != own.packageName || keys(found).isEmpty() || keys(found) != keys(own)) throw wrong
+        if (found.longVersionCode <= own.longVersionCode) throw UpdateError("Эта версия уже установлена.")
+    }
+
+    private fun sha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                digest.update(buffer, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** The rest is up to the system: it asks the user and replaces the application. */
+    private fun hand(file: File) {
+        val installer = context.packageManager.packageInstaller
+        installer.mySessions.forEach { runCatching { installer.abandonSession(it.sessionId) } }
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+            setAppPackageName(context.packageName)
+            setSize(file.length())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            }
+        }
+        val id = installer.createSession(params)
+        installer.openSession(id).use { session ->
+            session.openWrite("base.apk", 0, file.length()).use { out ->
+                file.inputStream().use { it.copyTo(out, 256 * 1024) }
+                session.fsync(out)
+            }
+            val mutable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+            session.commit(
+                PendingIntent.getBroadcast(
+                    context, id, Intent(context, InstallResult::class.java), PendingIntent.FLAG_UPDATE_CURRENT or mutable
+                ).intentSender
+            )
+        }
+    }
+
+    /** [message] is null when the user has simply refused. */
+    internal fun finished(message: String?) =
+        _state.update { it.copy(progress = null, installing = false, error = message.orEmpty(), asked = message == null) }
+
+    companion object {
+        private const val LATEST = "https://api.github.com/repos/qOrionx/Shield-AI/releases/latest"
+        private const val CHANNEL = "updates"
+        private const val NOTIFICATION = 77
+        private const val HOUR = 3600_000L
+        private const val DAY = 24 * HOUR
+        private const val STUCK = 90_000L
+    }
+}
+
+/** The answer of the system about the installation. */
+class InstallResult : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val updates = (context.applicationContext as ru.avtoshield.vpn.AvtoShieldApp).updates
+        when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                @Suppress("DEPRECATION")
+                val ask = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return updates.finished("Не удалось обновить.")
+                runCatching { context.startActivity(ask.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                    .onFailure { updates.finished("Откройте приложение и нажмите «Обновить» ещё раз.") }
+            }
+            PackageInstaller.STATUS_SUCCESS -> updates.finished("")
+            PackageInstaller.STATUS_FAILURE_ABORTED -> updates.finished(null)
+            PackageInstaller.STATUS_FAILURE_STORAGE -> updates.finished("Не хватает места на телефоне.")
+            else -> updates.finished("Система не установила обновление. Попробуйте ещё раз.")
+        }
+    }
+}

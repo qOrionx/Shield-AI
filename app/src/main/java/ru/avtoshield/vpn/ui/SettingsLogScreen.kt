@@ -386,6 +386,19 @@ fun SettingsLogScreen(vm: MainViewModel) {
                                 fontSize = 11.sp,
                                 color = TextSecondary
                             )
+                            if (vm.updates.supported) {
+                                val update by vm.updates.state.collectAsState()
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedButton({ vm.updates.check(manual = true) }, enabled = !update.checking && update.progress == null) {
+                                    Text(when {
+                                        update.checking -> "Проверяю…"
+                                        update.found != null -> "Обновить до ${update.found?.version}"
+                                        else -> "Проверить обновления"
+                                    })
+                                }
+                                val answer = update.error.ifBlank { if (update.checkedAt > 0 && update.found == null) "Установлена последняя версия" else "" }
+                                if (answer.isNotBlank()) Text(answer, fontSize = 12.sp, color = TextSecondary)
+                            }
                             Spacer(Modifier.height(8.dp))
                             val repoUrl = "https://github.com/qOrionx/Shield-AI"
                             Text(

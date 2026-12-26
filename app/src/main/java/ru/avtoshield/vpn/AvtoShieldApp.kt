@@ -22,6 +22,8 @@ class AvtoShieldApp : Application() {
     lateinit var brain: BrainController
         private set
 
+    val updates by lazy { ru.avtoshield.vpn.engine.Updates(this) { brain.fetchText(it) } }
+
     override fun onCreate() {
         super.onCreate()
         goCore = GoCoreNative()

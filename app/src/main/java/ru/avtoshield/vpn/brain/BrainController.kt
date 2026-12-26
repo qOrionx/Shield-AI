@@ -831,6 +831,28 @@ class BrainController(
         }
     }
 
+    /** A small public page: directly, and when this network does not let there, through a server. */
+    fun fetchText(url: String): String? {
+        val direct = if (_networkMode.value == NetworkMode.WHITELIST && vpnRunning.value) null else runCatching {
+            val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            try {
+                conn.connectTimeout = 8000
+                conn.readTimeout = 8000
+                conn.setRequestProperty("User-Agent", "Shield-AI")
+                if (conn.responseCode == 200) conn.inputStream.bufferedReader().use { it.readText() } else null
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+        if (direct != null || !vpnRunning.value || !backend.isAvailable || defaultVpnKey.isBlank()) return direct
+        return backend.probeUrl(
+            ProbeRequest(
+                mode = RouteKind.VPN, serverKey = defaultVpnKey, url = url, timeoutMs = 12_000,
+                readBody = true, maxBytes = 512 * 1024, headers = mapOf("User-Agent" to "Shield-AI")
+            )
+        ).takeIf { it.ok }?.bodySnippet
+    }
+
     /** The last result of every server in this network, see [ServerHealth.results]. */
     fun serverResults(): Map<String, ServerHealth.Result> = health.results()
 

@@ -13,8 +13,11 @@ android {
         manifestPlaceholders["appLabel"] = "@string/app_name"
         minSdk = 29
         targetSdk = 34
-        versionCode = 5
-        versionName = "0.2.0-beta"
+        versionCode = 6
+        versionName = "0.2.1-beta"
+
+        // Only the build that GitHub offers can be replaced by the next one from there.
+        buildConfigField("boolean", "UPDATES", "false")
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -34,6 +37,7 @@ android {
             if (providers.gradleProperty("personalApp").isPresent) {
                 applicationIdSuffix = ".plus"
                 manifestPlaceholders["appLabel"] = "Щит AI"
+                buildConfigField("boolean", "UPDATES", "true")
                 signingConfig = signingConfigs.getByName("debug")
             }
             proguardFiles(
