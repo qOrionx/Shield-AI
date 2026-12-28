@@ -107,6 +107,71 @@ pub async fn ask_dns(server: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// A spare for the DNS server of the network: a hotspot may name itself as one and never answer.
+const SPARE_DNS: [[u8; 4]; 2] = [[77, 88, 8, 8], [77, 88, 8, 1]];
+/// How long the network's own server is asked alone. Only it knows the names of an internal network.
+const SPARE_AFTER: Duration = Duration::from_millis(400);
+/// A server that kept silent is not waited for during this time, but it is still asked.
+const SILENT_FOR: Duration = Duration::from_secs(60);
+
+/// The server that kept silent last, and until when it is remembered.
+type Silent = Mutex<Option<(SocketAddr, Instant)>>;
+
+/// Asks the DNS server of the network, and a public one when that one keeps silent.
+pub async fn ask_local_dns(server: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
+    static SILENT: Silent = Mutex::new(None);
+    if server.ip().is_loopback() {
+        return ask_dns(server, query).await;
+    }
+    let spare = SPARE_DNS.map(|ip| SocketAddr::from((ip, 53))).into_iter().find(|spare| *spare != server)?;
+    ask_with_spare(&SILENT, server, spare, query).await
+}
+
+async fn ask_with_spare(silent: &Silent, server: SocketAddr, spare: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
+    let known = silent.lock().unwrap().is_some_and(|(who, until)| who == server && Instant::now() < until);
+    let mark = |is_silent: bool| {
+        *silent.lock().unwrap() = is_silent.then(|| (server, Instant::now() + SILENT_FOR));
+    };
+    let own = ask_dns(server, query);
+    tokio::pin!(own);
+    let mut own_failed = false;
+    if !known {
+        match timeout(SPARE_AFTER, &mut own).await {
+            Ok(Some(answer)) => return Some(answer),
+            Ok(None) => own_failed = true,
+            Err(_) => {}
+        }
+    }
+    let other = ask_dns(spare, query);
+    tokio::pin!(other);
+    let mut second = None;
+    let mut other_done = false;
+    while !(own_failed && other_done) {
+        tokio::select! {
+            answer = &mut own, if !own_failed => match answer {
+                Some(answer) => {
+                    mark(false);
+                    return Some(answer);
+                }
+                None => own_failed = true,
+            },
+            answer = &mut other, if !other_done => {
+                other_done = true;
+                // "No such name" may be wrong about an internal network, so its own server gets time to object.
+                if answer.as_ref().is_some_and(|a| known || a[3] & 15 == 0) {
+                    mark(true);
+                    return answer;
+                }
+                second = answer;
+            }
+        }
+    }
+    if second.is_some() {
+        mark(true);
+    }
+    second
+}
+
 #[derive(Clone, Copy)]
 pub struct LocalDns {
     pub server: SocketAddr,
@@ -200,7 +265,7 @@ impl Resolver {
 
 async fn ask_all(local: LocalDns, host: &str) -> Option<(Vec<IpAddr>, Duration)> {
     let ask = |kind| async move {
-        let answer = ask_dns(local.server, &sniff::dns_query(host, kind)?).await?;
+        let answer = ask_local_dns(local.server, &sniff::dns_query(host, kind)?).await?;
         let (ttl, _) = dns::lifetime(&answer)?;
         Some((sniff::dns_addresses(&answer), ttl))
     };
@@ -269,5 +334,83 @@ impl TransportStream for Pipe {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.poll_write(cx, buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::tests::answer;
+
+    const OWN: [u8; 4] = [10, 0, 0, 1];
+    const SPARE: [u8; 4] = [10, 0, 0, 2];
+
+    /// A DNS server on this computer: answers with the address after a delay, says "no such name", or keeps silent.
+    async fn server(delay: u64, reply: Option<Option<[u8; 4]>>) -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0; 512];
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                let Some(reply) = reply else { continue };
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let out = if let Some(ip) = reply {
+                    answer(&buf[..n], 60, ip)
+                } else {
+                    let mut out = sniff::dns_empty_reply(&buf[..n]).unwrap();
+                    out[3] = out[3] & 0xf0 | 3;
+                    out
+                };
+                let _ = socket.send_to(&out, from).await;
+            }
+        });
+        addr
+    }
+
+    async fn ask(silent: &Silent, own: SocketAddr, spare: SocketAddr) -> (Vec<IpAddr>, u8, Duration) {
+        let start = Instant::now();
+        let got = ask_with_spare(silent, own, spare, &sniff::dns_query("ya.ru", 1).unwrap()).await.unwrap();
+        (sniff::dns_addresses(&got), got[3] & 15, start.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_of_the_network_has_a_spare() {
+        let silent = Silent::default();
+        let (own, spare) = (server(0, None).await, server(0, Some(Some(SPARE))).await);
+        let (ips, _, took) = ask(&silent, own, spare).await;
+        assert_eq!(ips, [IpAddr::from(SPARE)]);
+        assert!(took >= SPARE_AFTER && took < Duration::from_millis(1200), "{took:?}");
+        let (ips, _, took) = ask(&silent, own, spare).await;
+        assert_eq!(ips, [IpAddr::from(SPARE)]);
+        assert!(took < Duration::from_millis(300), "a known silent server is not waited for: {took:?}");
+    }
+
+    #[tokio::test]
+    async fn the_server_of_the_network_comes_first() {
+        let silent = Silent::default();
+        let (own, spare) = (server(100, Some(Some(OWN))).await, server(0, Some(Some(SPARE))).await);
+        assert_eq!(ask(&silent, own, spare).await.0, [IpAddr::from(OWN)]);
+        assert!(silent.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_internal_name_waits_for_its_own_server() {
+        let (own, spare) = (server(700, Some(Some(OWN))).await, server(0, Some(None)).await);
+        assert_eq!(ask(&Silent::default(), own, spare).await.0, [IpAddr::from(OWN)]);
+    }
+
+    #[tokio::test]
+    async fn no_such_name_is_an_answer_when_nobody_objects() {
+        let (own, spare) = (server(0, None).await, server(0, Some(None)).await);
+        let (ips, code, _) = ask(&Silent::default(), own, spare).await;
+        assert!(ips.is_empty() && code == 3);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_comes_back_is_remembered_no_longer() {
+        let (own, spare) = (server(0, Some(Some(OWN))).await, server(300, Some(Some(SPARE))).await);
+        let silent: Silent = Mutex::new(Some((own, Instant::now() + SILENT_FOR)));
+        assert_eq!(ask(&silent, own, spare).await.0, [IpAddr::from(OWN)]);
+        assert!(silent.lock().unwrap().is_none());
     }
 }

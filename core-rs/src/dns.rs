@@ -316,7 +316,7 @@ impl Stack {
         if !local || self.stopped() {
             return None;
         }
-        net::ask_dns(net::dns_server(&cfg.local_dns)?, query).await
+        net::ask_local_dns(net::dns_server(&cfg.local_dns)?, query).await
     }
 
     pub async fn resolve(self: &Arc<Self>, query: &[u8]) -> Option<Vec<u8>> {
@@ -417,7 +417,7 @@ pub async fn first_v4(stack: &Arc<Stack>, domain: &str) -> Option<std::net::IpAd
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub fn answer(query: &[u8], ttl: u32, ip: [u8; 4]) -> Vec<u8> {
