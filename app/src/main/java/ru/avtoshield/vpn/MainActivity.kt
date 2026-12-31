@@ -54,6 +54,12 @@ class MainActivity : ComponentActivity() {
         takeShared(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        // It was on and has ended by itself: nobody has to press the button again.
+        ru.avtoshield.vpn.vpn.Guard.revive(this)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         takeShared(intent)

@@ -115,7 +115,7 @@ fun HomeScreen(
         Text(when {
             phase == VpnState.ERROR -> "Проверьте журнал и нажмите на круг для повтора"
             running && !hasServers -> "Сайты идут напрямую, YouTube приложение пробует ускорить само. Для заблокированных сайтов добавьте подписку."
-            running -> "$netLabel  ·  " + if (wl) "Белый список" else "Обычная сеть"
+            running -> "$netLabel  ·  " + if (wl) "Белые списки" else "Обычная сеть"
             else -> "Нажмите на круг, чтобы подключиться"
         }, color = TextSecondary, fontSize = 14.sp, textAlign = TextAlign.Center)
         if (issue.isNotBlank()) Text(issue, color = Rose)
@@ -166,7 +166,7 @@ fun HomeScreen(
                 Text("Режим сети", fontWeight = FontWeight.SemiBold, color = TextPrimary)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "В режиме «Авто» Щит AI сам определяет, когда сеть пропускает только сайты из белого списка (БС).",
+                    "В режиме «Авто» Щит AI сам определяет, когда сеть пропускает только сайты из белых списков.",
                     fontSize = 12.sp,
                     color = TextSecondary
                 )
@@ -178,7 +178,7 @@ fun HomeScreen(
                     val options = listOf(
                         ModeOverride.AUTO to "Авто",
                         ModeOverride.FORCE_NORMAL to "Обычный",
-                        ModeOverride.FORCE_WHITELIST to "БС"
+                        ModeOverride.FORCE_WHITELIST to "Белые списки"
                     )
                     options.forEach { (ov, label) ->
                         FilterChip(

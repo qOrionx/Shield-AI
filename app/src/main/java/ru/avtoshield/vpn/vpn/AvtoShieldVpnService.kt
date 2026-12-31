@@ -48,6 +48,10 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         const val ACTION_STOP = "ru.avtoshield.vpn.STOP"
         private fun prefs(context: Context) = context.getSharedPreferences("service", Context.MODE_PRIVATE)
 
+        /** The service exists in this process, whatever its state. */
+        @Volatile var alive = false
+            private set
+
         /** The VPN was on when the process ended. */
         fun wasOn(context: Context): Boolean = prefs(context).getBoolean("on", false)
 
@@ -85,7 +89,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         private const val ACTION_PAUSE = "ru.avtoshield.vpn.PAUSE"
         private const val PAUSE_LIMIT_MS = 60_000L
         const val ACTION_NOT_LOADING = "ru.avtoshield.vpn.NOT_LOADING"
-        private const val CHANNEL_ID = "avtoshield_vpn_channel"
+        const val CHANNEL_ID = "avtoshield_vpn_channel"
         private const val NOTIF_ID = 1001
         private const val RESTART_LIMIT_MS = 45_000L
         private const val TUN_IPV4 = "10.111.0.1"
@@ -120,7 +124,9 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
 
     override fun onCreate() {
         super.onCreate()
+        alive = true
         createNotificationChannel()
+        Guard.lastCrash(this)?.let { app.brain.log("ERROR", "Приложение падало, VPN включён снова: ${it.lineSequence().take(3).joinToString(" ")}") }
         app.brain.setAwake(getSystemService(android.os.PowerManager::class.java).isInteractive)
         registerReceiver(screen, android.content.IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) })
     }
@@ -129,6 +135,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         when (intent?.action) {
             ACTION_STOP -> {
                 prefs(this).edit().putBoolean("on", false).apply()
+                Guard.disarm(this)
                 scope.launch(serial) { shutdown(); stopSelf(startId) }
                 return START_NOT_STICKY
             }
@@ -151,6 +158,8 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
             else -> {
                 shownText = ""
                 prefs(this).edit().putBoolean("on", true).apply()
+                Guard.disarm(this)
+                Guard.arm(this)
                 val notif = buildNotification("Подключение…")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -308,8 +317,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         val done = java.util.concurrent.atomic.AtomicBoolean(false)
         scope.launch {
             delay(limitMs)
-            // Android brings a service of this kind back by itself, and the VPN starts anew.
-            if (!done.get() && wasOn(this@AvtoShieldVpnService)) android.os.Process.killProcess(android.os.Process.myPid())
+            if (!done.get() && wasOn(this@AvtoShieldVpnService)) Guard.endProcess(this@AvtoShieldVpnService)
         }
         scope.launch(serial) {
             try {
@@ -385,6 +393,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
 
     override fun onDestroy() {
         destroyed = true
+        alive = false
         runCatching { unregisterReceiver(screen) }
         scope.launch(serial) {
             if (tunInterface != null) shutdown()
@@ -396,6 +405,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
     override fun onRevoke() {
         // Another VPN was turned on, or this one was turned off in the settings of Android: not to come back by itself.
         prefs(this).edit().putBoolean("on", false).apply()
+        Guard.disarm(this)
         stopSelf()
     }
 
@@ -624,7 +634,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
     private fun updateNotification() {
         if (!app.brain.vpnRunning.value) return
         val mode = app.brain.networkMode.value
-        val modeText = if (mode == NetworkMode.WHITELIST) "Белый список" else "Обычный режим"
+        val modeText = if (mode == NetworkMode.WHITELIST) "Белые списки" else "Обычный режим"
         val netLabel = app.brain.networkLabel.value
         val text = "${app.brain.connection.state.value.title(app.brain.hasServers)} · $netLabel · $modeText"
         if (text == shownText) return // the system reports signal changes all the time

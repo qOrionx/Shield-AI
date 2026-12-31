@@ -107,6 +107,10 @@
             android:exported="false" />
 
         <receiver
+            android:name=".vpn.GuardReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".vpn.BootReceiver"
             android:enabled="true"
             android:exported="true">

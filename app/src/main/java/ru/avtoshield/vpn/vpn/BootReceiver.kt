@@ -12,9 +12,8 @@ class BootReceiver : BroadcastReceiver() {
         val app = context.applicationContext as? AvtoShieldApp ?: return
         // An update kills the application just like a reboot: bring back the VPN that was on.
         val wanted = updated || app.brain.settings.value.startAfterBoot
-        if (!wanted || !AvtoShieldVpnService.wasOn(context) || AvtoShieldVpnService.consent(context) != null) return
-        context.startForegroundService(
-            Intent(context, AvtoShieldVpnService::class.java).setAction(AvtoShieldVpnService.ACTION_START)
-        )
+        if (!wanted || !AvtoShieldVpnService.wasOn(context)) return
+        Guard.arm(context)
+        Guard.revive(context)
     }
 }

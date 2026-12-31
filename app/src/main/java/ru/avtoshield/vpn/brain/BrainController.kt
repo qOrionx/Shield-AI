@@ -519,7 +519,7 @@ class BrainController(
         val cfg = _settings.value
         if (cfg.modeOverride != ModeOverride.AUTO) {
             val forced = whitelistDetector.currentMode(cfg.modeOverride)
-            val label = if (cfg.modeOverride == ModeOverride.FORCE_WHITELIST) "БС" else "Обычный"
+            val label = if (cfg.modeOverride == ModeOverride.FORCE_WHITELIST) "Белые списки" else "Обычный"
             _wlCheckStatus.value = "Ручной режим: $label (для авто — выбери «Авто»)"
             applyNetworkMode(forced, "ручной режим: ${cfg.modeOverride}")
             return forced
