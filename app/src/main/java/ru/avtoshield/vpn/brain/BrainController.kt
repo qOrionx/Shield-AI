@@ -352,6 +352,15 @@ class BrainController(
         (_rules.value[pkg]?.mode ?: AppRuleMode.AUTO) == AppRuleMode.AUTO &&
             (SeedRules.classifyPackage(pkg) == SeedRules.AppProfile.RU_DIRECT || SeedRules.isRussianDomain(domain))
 
+    private val slowOpenings = ConcurrentHashMap<String, Long>()
+
+    /** Once may be an accident, twice in ten minutes is how this network treats the site. */
+    private fun noteSlowOpening(domain: String, now: Long) {
+        if (slowOpenings.size > 200) slowOpenings.clear()
+        val before = slowOpenings.put(domain, now) ?: return
+        if (now - before in 1_000L..600_000L) routePlanner.markAutoVpnDomain(domain, ttlMs = 3600_000L, nowMs = now)
+    }
+
     fun onTelemetryBatch(events: List<TelemetryEvent>) {
         val now = System.currentTimeMillis()
         val mode = _networkMode.value
@@ -375,6 +384,9 @@ class BrainController(
                 currentRoute = prev?.currentRoute,
                 dpiBenched = scoreMatrix.isBenched(pkg, ScoreMatrix.ROUTE_DPI, now)
             )
+            // The way past inspection cost seconds and a server has opened the site: next time it goes there at once.
+            if (ev.route == "DPI_BYPASS" && ev.error == OPENED_THROUGH && ev.domain.isNotBlank() && _rules.value[pkg]?.mode != AppRuleMode.FORCE_DPI)
+                noteSlowOpening(ev.domain, now)
             if (ev.route == "DPI_BYPASS" && ev.outcome != "open" && ev.outcome != "ok" && ev.outcome != "tls_ok") {
                 if (staleDpi) {
                     log("INFO", "Устаревший сокет DPI (${ev.strategy}) на ${ev.domain.ifBlank { ev.dstIp }} [$pkg]: ${ev.outcome}", pkg)
@@ -1908,6 +1920,8 @@ class BrainController(
     }
 
     private companion object {
+        /** The words of the core, see stack.rs. */
+        const val OPENED_THROUGH = "opened through a server"
         /** With traffic flowing or a recent check there is nothing to verify. */
         const val IDLE_CHECK_MS = 60_000L
         const val STANDBY_CHECK_MS = 8 * 60_000L

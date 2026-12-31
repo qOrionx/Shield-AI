@@ -13,35 +13,43 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import ru.avtoshield.vpn.engine.Reports
 import ru.avtoshield.vpn.ui.theme.*
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private const val WHAT = "Уйдут: сбои, перезапуски, скорость, смена сети и оператор, батарея и память, модель телефона."
-private const val NOT = "Не уйдут: сайты, приложения, переписка, адреса и ключи серверов."
-private const val HOW = "Отчёт зашифрован, прочитать его может только тот компьютер. Письма передаёт сервис ntfy.sh, он видит адрес в интернете и время."
+internal const val WHAT = "Уйдут: сбои, перезапуски, скорость, смена сети и оператор, батарея и память, модель телефона."
+internal const val NOT = "Не уйдут: сайты, приложения, переписка, адреса и ключи серверов."
+internal const val HOW = "Отчёт зашифрован, прочитать его может только компьютер получателя. Письма передаёт сервис ntfy.sh, он видит адрес в интернете и время."
 
 /** Nothing is sent before the owner of the phone agrees here. */
 @Composable
 fun InviteDialog(vm: MainViewModel) {
     val invited by vm.invited.collectAsStateWithLifecycle()
-    val invite = invited ?: return
+    val info by vm.reports.info.collectAsStateWithLifecycle()
+    val update by vm.updates.state.collectAsStateWithLifecycle()
+    val news by vm.updates.news.collectAsStateWithLifecycle()
+    val own = invited == null
+    // One window at a time: first the update and its news.
+    if (own && (vm.askLater || info.asked || news.isNotEmpty() || update.found != null && !update.asked)) return
+    val invite = invited ?: Reports.HOME
     var name by remember(invite) { mutableStateOf(Build.MODEL) }
-    val close = { vm.invited.value = null }
+    val close = { if (own) vm.reports.decline() else vm.invited.value = null }
     AlertDialog(
-        onDismissRequest = close,
+        // A tap past the window is not an answer: the question comes back at the next start.
+        onDismissRequest = { if (own) vm.askLater = true else close() },
         title = { Text("Отправлять отчёты о сбоях?") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Их получит компьютер того, кто прислал вам это приглашение.")
+                Text(if (own) "Так разработчик этой сборки узнает о сбоях и починит их." else "Их получит компьютер того, кто прислал вам это приглашение.")
                 Text(WHAT)
                 Text(NOT)
                 Text(HOW, fontSize = 13.sp, lineHeight = 18.sp, color = TextSecondary)
                 OutlinedTextField(name, { name = it.take(40) }, singleLine = true, label = { Text("Как назвать этот телефон") }, shape = RoundedCornerShape(14.dp))
             }
         },
-        confirmButton = { TextButton({ vm.reports.accept(invite, name.trim()); close() }) { Text("Согласиться") } },
+        confirmButton = { TextButton({ vm.reports.accept(invite, name.trim()); vm.invited.value = null }) { Text("Согласиться") } },
         dismissButton = { TextButton(close) { Text("Не нужно") } }
     )
 }

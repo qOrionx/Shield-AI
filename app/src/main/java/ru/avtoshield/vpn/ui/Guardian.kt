@@ -12,6 +12,8 @@ import androidx.compose.ui.geometry.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.*
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
@@ -20,6 +22,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import ru.avtoshield.vpn.ui.stories.CanvasPen
+import ru.avtoshield.vpn.ui.stories.HomeFace
+import ru.avtoshield.vpn.ui.stories.winterHat
 import ru.avtoshield.vpn.ui.theme.*
 import ru.avtoshield.vpn.vpn.VpnState
 import kotlin.math.*
@@ -86,7 +91,16 @@ fun Guardian(state: VpnState, hat: Boolean, toggle: () -> Unit) {
             7f+random.nextFloat()*12, 0.8f+random.nextFloat()*1.45f) }
     }
     val action = if (state.active) "Отключить VPN" else "Включить VPN"
-    Canvas(Modifier.size(228.dp).semantics {
+    DisposableEffect(Unit) {
+        HomeFace.tint = tint
+        HomeFace.open = open
+        onDispose { HomeFace.place = null }
+    }
+    Canvas(Modifier.size(228.dp).onGloballyPositioned {
+        val s = it.size.width / 228f
+        val middle = it.positionInRoot()
+        HomeFace.place = Triple(middle.x + it.size.width / 2f, middle.y + it.size.height / 2f + (if (hat) 18 else 3) * s, 75 * s)
+    }.graphicsLayer { alpha = if (HomeFace.away) 0f else 1f }.semantics {
         contentDescription = action
         stateDescription = state.title
     }.clickable(
@@ -144,48 +158,7 @@ fun Guardian(state: VpnState, hat: Boolean, toggle: () -> Unit) {
                     }
                 }
             }
-            if (hat) rotate(0.35f * breath + 2.2f*b, Offset.Zero) { winterHat(b, t) }
+            if (hat) rotate(0.35f * breath + 2.2f*b, Offset.Zero) { drawIntoCanvas { CanvasPen(it.nativeCanvas).winterHat(b, t) } }
         }
     }
-}
-
-private fun DrawScope.winterHat(bounce: Float, time: Float) {
-    // The hem crosses the 75-unit ring at x = ±59, y = -46.
-    // Close the crown up inside that hem so no fabric can protrude below it.
-    val swing = sin(time * 1.8f) * 1.5f - 3.2f * bounce
-    val pom = Offset(78f + swing, -63f + 1.4f * sin(time * 2.2f) + bounce * 4)
-    val velvet = Path().apply {
-        moveTo(-59f, -54f)
-        cubicTo(-54f, -84f, -39f, -118f, 3f, -118f)
-        cubicTo(36f, -118f, 62f, -110f, pom.x, pom.y - 2)
-        quadraticTo(61f, -71f, 45f, -84f)
-        quadraticTo(56f, -69f, 59f, -54f)
-        quadraticTo(0f, -65f, -59f, -54f)
-        close()
-    }
-    drawPath(velvet, Brush.linearGradient(listOf(Color(0xFFFF7563), Color(0xFFEB3745),
-        Color(0xFFC61332)), Offset(-48f, -112f), Offset(47f, -60f)))
-    clipPath(velvet) {
-        drawPath(Path().apply {
-            moveTo(18f,-104f)
-            cubicTo(46f,-107f,57f,-84f,83f,-57f)
-            lineTo(59f,-48f)
-            quadraticTo(50f,-92f,18f,-104f)
-        }, Color(0xFF91132C).copy(alpha=.55f))
-        drawPath(Path().apply {
-            moveTo(-46f,-72f)
-            quadraticTo(-37f,-108f,-5f,-111f)
-            quadraticTo(-31f,-99f,-46f,-72f)
-        }, Color.White.copy(alpha=.18f))
-    }
-    val fur = Path().apply {
-        moveTo(-58f,-65f)
-        cubicTo(-24f,-74f,24f,-74f,58f,-65f)
-        cubicTo(72f,-62f,69f,-36f,56f,-39f)
-        cubicTo(23f,-47f,-23f,-47f,-56f,-39f)
-        cubicTo(-69f,-36f,-72f,-62f,-58f,-65f)
-        close()
-    }
-    drawPath(fur, Brush.verticalGradient(listOf(Color.White,Color(0xFFF9FCFF),Color(0xFFD4E3F7)),-67f,-40f))
-    drawCircle(Brush.radialGradient(listOf(Color.White, Color(0xFFD2E1F7)),pom-Offset(4f,5f),21f),15.5f,pom)
 }

@@ -75,6 +75,13 @@ internal object ReportSeal {
         return hmac(hmac(salt, secret), INFO.toByteArray() + 1)
     }
 
+    /** Whether the owner of the key has really said that. */
+    fun signed(text: String, signature: String, by: String): Boolean = runCatching {
+        java.security.Signature.getInstance("SHA256withECDSA").run {
+            initVerify(publicKey(by)); update(text.toByteArray()); verify(Base64.getUrlDecoder().decode(signature))
+        }
+    }.getOrDefault(false)
+
     fun close(open: ByteArray, to: String): String {
         val pair = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
         val secret = KeyAgreement.getInstance("ECDH").run { init(pair.private); doPhase(publicKey(to), true); generateSecret() }
@@ -99,7 +106,7 @@ internal data class ReportHead(val id: String, val name: String, val app: String
  * on the phone until that computer confirms it, so neither of them has to be on the net at the same time.
  */
 class Reports(private val context: Context, private val fetch: (String) -> String?, private val state: () -> String) {
-    data class Info(val on: Boolean = false, val invited: Boolean = false, val waiting: Int = 0, val receivedAt: Long = 0L, val sending: Boolean = false)
+    data class Info(val on: Boolean = false, val invited: Boolean = false, val waiting: Int = 0, val receivedAt: Long = 0L, val sending: Boolean = false, val asked: Boolean = true)
 
     private val prefs by lazy { context.getSharedPreferences("reports", Context.MODE_PRIVATE) }
     private val file by lazy { File(context.filesDir, "reports.jsonl") }
@@ -122,8 +129,12 @@ class Reports(private val context: Context, private val fetch: (String) -> Strin
     }
 
     private fun show(sending: Boolean = false) {
-        _info.value = Info(on, prefs.getString("box", "").orEmpty().isNotBlank(), _events.value.size, prefs.getLong("received", 0L), sending)
+        _info.value = Info(on, BuildConfig.UPDATES || prefs.contains("box"), _events.value.size, prefs.getLong("received", 0L), sending,
+            asked = !BuildConfig.UPDATES || on || prefs.getBoolean("declined", false) || prefs.contains("box"))
     }
+
+    /** The question of the first start has been answered with "no"; it is not repeated. */
+    fun decline() { prefs.edit().putBoolean("declined", true).apply(); show() }
 
     fun accept(invite: ReportInvite, name: String) {
         scope.launch {
@@ -140,6 +151,7 @@ class Reports(private val context: Context, private val fetch: (String) -> Strin
 
     /** Turned off means that nothing is left behind either. */
     fun turn(value: Boolean) {
+        if (value && !prefs.contains("box")) return accept(HOME, "")
         scope.launch {
             on = value
             prefs.edit().putBoolean("on", value).putLong("tried", 0L).apply()
@@ -202,7 +214,7 @@ class Reports(private val context: Context, private val fetch: (String) -> Strin
         prefs.edit().putLong("asked", System.currentTimeMillis()).apply()
         val id = prefs.getString("id", "")
         val got = fetch("$RELAY/${prefs.getString("box", "")}-ok/raw?poll=1&since=12h")?.lineSequence()
-            ?.mapNotNull { line -> line.trim().split(' ').takeIf { it.size == 2 && it[0] == id }?.get(1)?.toLongOrNull() }?.maxOrNull() ?: return
+            ?.mapNotNull { line -> line.trim().split(' ').takeIf { it.size == 3 && it[0] == id && ReportSeal.signed("${it[0]} ${it[1]}", it[2], prefs.getString("key", "").orEmpty()) }?.get(1)?.toLongOrNull() }?.maxOrNull() ?: return
         // Never more than was really sent: the next numbers are still to come.
         val upTo = minOf(got, prefs.getLong("next", 1L) - 1)
         if (_events.value.none { it.n <= upTo }) return
@@ -294,6 +306,8 @@ class Reports(private val context: Context, private val fetch: (String) -> Strin
 
     companion object {
         const val RELAY = "https://ntfy.sh"
+        /** Of the one who makes this build. The key only closes letters, it cannot open them. */
+        val HOME = ReportInvite("b9a5dc474be9520eea7f8d3b58620ea1c386fb69", "BNCKHOiT5y_zVNGxrDPMhzlIYso9_xj594x5CgPxTUfEsIo4Or9U-uGPOFDc1243kIAz_tIT8pwngnkSb4cWoYk")
         private const val MINUTE = 60_000L
         private const val REPEAT_MS = 10 * MINUTE
         private const val URGENT_MS = 10 * MINUTE

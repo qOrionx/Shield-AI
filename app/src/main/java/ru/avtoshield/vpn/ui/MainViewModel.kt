@@ -1,5 +1,7 @@
 package ru.avtoshield.vpn.ui
 
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
 import android.app.Application
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.delay
@@ -143,6 +145,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Text shared by another application or taken from the clipboard. Nothing is added without a confirmation. */
     val offered = MutableStateFlow<ru.avtoshield.vpn.subscription.SharedText?>(null)
     /** An invitation to send reports, waits for the consent of the owner of the phone. */
+    /** The question about reports has been passed over in this visit. */
+    var askLater by androidx.compose.runtime.mutableStateOf(false)
     val invited = MutableStateFlow<ru.avtoshield.vpn.engine.ReportInvite?>(null)
     val reports = app.reports
 

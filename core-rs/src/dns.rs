@@ -27,6 +27,8 @@ pub const MIN_TTL: Duration = Duration::from_secs(30);
 pub const MAX_TTL: Duration = Duration::from_secs(3600);
 const STALE_FOR: Duration = Duration::from_secs(6 * 3600);
 const CACHE_SIZE: usize = 2048;
+/// An answer of the network's own server given in place of a silent server: operators forge those, so it is not kept.
+const DOUBTFUL_TTL: u32 = 5;
 
 fn be16(b: &[u8], at: usize) -> Option<usize> {
     Some(usize::from(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?])))
@@ -118,6 +120,21 @@ pub fn lifetime(msg: &[u8]) -> Option<(Duration, Vec<usize>)> {
         }
     }
     Some((if answers == 0 { MIN_TTL } else { ttl.max(MIN_TTL) }, at))
+}
+
+/// Operators close a site by naming this very device as its address.
+fn is_forged(domain: &str, answer: &[u8]) -> bool {
+    domain != "localhost"
+        && !domain.ends_with(".localhost")
+        && sniff::dns_addresses(answer).iter().any(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
+/// Applications and the system must ask again soon.
+fn shorten(answer: &mut [u8]) {
+    for at in lifetime(answer).map(|(_, at)| at).unwrap_or_default() {
+        let ttl = u32::from_be_bytes(answer[at..at + 4].try_into().unwrap());
+        answer[at..at + 4].copy_from_slice(&ttl.min(DOUBTFUL_TTL).to_be_bytes());
+    }
 }
 
 // ---- Sessions ----
@@ -273,7 +290,8 @@ impl Stack {
         None
     }
 
-    async fn look_up(&self, query: &[u8], cfg: &Config, remote: bool, local: bool) -> Option<Vec<u8>> {
+    /// The answer and whether it may be kept.
+    async fn look_up(&self, query: &[u8], cfg: &Config, remote: bool, local: bool) -> Option<(Vec<u8>, bool)> {
         if remote {
             let servers = self.candidates(&cfg.server, false);
             let until = Tick::now() + TIMEOUT;
@@ -293,7 +311,7 @@ impl Stack {
                             for silent in &servers[..i] {
                                 self.note_fail(silent, "dns");
                             }
-                            return Some(answer);
+                            return Some((answer, true));
                         }
                         _ if launched < servers.len() => {
                             asked.push(ask(launched));
@@ -316,7 +334,15 @@ impl Stack {
         if !local || self.stopped() {
             return None;
         }
-        net::ask_local_dns(net::dns_server(&cfg.local_dns)?, query).await
+        let mut answer = net::ask_local_dns(net::dns_server(&cfg.local_dns)?, query).await?;
+        let (domain, _) = sniff::dns_question(query).unwrap_or_default();
+        if remote && is_forged(&domain, &answer) {
+            return None;
+        }
+        if remote {
+            shorten(&mut answer);
+        }
+        Some((answer, !remote))
     }
 
     pub async fn resolve(self: &Arc<Self>, query: &[u8]) -> Option<Vec<u8>> {
@@ -347,9 +373,13 @@ impl Stack {
                 calls.insert(key.clone(), call.clone());
                 let (stack, query, key) = (self.clone(), query.to_vec(), key.clone());
                 tokio::spawn(async move {
-                    let answer = stack.look_up(&query, &cfg, remote, local).await.map(Arc::new);
+                    let found = stack.look_up(&query, &cfg, remote, local).await;
+                    let keep = found.as_ref().is_some_and(|(_, keep)| *keep);
+                    let answer = found.map(|(answer, _)| Arc::new(answer));
                     if let Some(answer) = &answer {
-                        stack.dns.put(key.clone(), answer, Instant::now());
+                        if keep {
+                            stack.dns.put(key.clone(), answer, Instant::now());
+                        }
                         if !domain.is_empty() {
                             for ip in sniff::dns_addresses(answer) {
                                 stack.remember(ip, &domain);
@@ -469,5 +499,26 @@ pub(crate) mod tests {
         assert_eq!(policy(&cfg, "ya.ru"), (false, true));
         cfg.guests = vec!["a".into()];
         assert_eq!(policy(&cfg, "ya.ru"), (false, false));
+    }
+
+    #[test]
+    fn forged_answers_are_noticed_and_doubtful_ones_do_not_live_long() {
+        let query = sniff::dns_query("www.instagram.com", 1).unwrap();
+        let answer = |ip: [u8; 4]| {
+            let mut out = sniff::dns_empty_reply(&query).unwrap();
+            out[7] = 1;
+            out.extend([0xC0, 12, 0, 1, 0, 1, 0, 0, 14, 16, 0, 4]);
+            out.extend(ip);
+            out
+        };
+        assert!(is_forged("www.instagram.com", &answer([127, 0, 0, 1])));
+        assert!(is_forged("www.instagram.com", &answer([0, 0, 0, 0])));
+        assert!(!is_forged("www.instagram.com", &answer([57, 144, 1, 1])));
+        assert!(!is_forged("printer.lan", &answer([192, 168, 1, 5])));
+        assert!(!is_forged("localhost", &answer([127, 0, 0, 1])));
+        let mut kept = answer([57, 144, 1, 1]);
+        shorten(&mut kept);
+        let at = lifetime(&kept).unwrap().1[0];
+        assert_eq!(kept[at..at + 4], 5u32.to_be_bytes());
     }
 }

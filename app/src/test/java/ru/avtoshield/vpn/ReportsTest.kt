@@ -48,6 +48,26 @@ class ReportsTest {
         assertThrows(Exception::class.java) { open(letter.dropLast(6) + "AAAAAA") }
     }
 
+    @Test fun `a confirmation is believed only with the signature of the computer`() {
+        val sign = Base64.getUrlEncoder().withoutPadding().encodeToString(java.security.Signature.getInstance("SHA256withECDSA").run {
+            initSign(pair.private); update("ab12 7".toByteArray()); sign()
+        })
+        assertTrue(ReportSeal.signed("ab12 7", sign, key))
+        assertFalse(ReportSeal.signed("ab12 8", sign, key))
+        assertFalse(ReportSeal.signed("ab12 7", "AAAA", key))
+    }
+
+    @Test fun `a setting is not kept as two different things`() {
+        // Android stops the application when a number is read as a yes or no.
+        val source = java.io.File("src/main/java/ru/avtoshield/vpn/engine/Reports.kt").readText()
+        val kinds = Regex("(?:get|put)(Boolean|Long|String|Int)\\(\"(\\w+)\"").findAll(source).groupBy({ it.groupValues[2] }, { it.groupValues[1] })
+        assertTrue(kinds.size > 4)
+        assertEquals(emptyMap<String, Any>(), kinds.filterValues { it.toSet().size > 1 })
+    }
+
+    @Test fun `the address of this build is whole`() =
+        assertEquals(Reports.HOME, ReportInvite.find("shield-report:1:${Reports.HOME.box}:${Reports.HOME.key}"))
+
     @Test fun `letters fit the relay and keep every event in order`() {
         val random = java.util.Random(1)
         val events = (1L..400L).map { ReportEvent(it, 1_000L * it, "сервер", "Ответ за ${random.nextInt(9000)} мс", it % 9 == 0L, "батарея ${random.nextInt(100)} %") } +
