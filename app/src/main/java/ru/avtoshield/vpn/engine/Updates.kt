@@ -76,8 +76,8 @@ data class Release(val version: String, val changes: List<String>, val url: Stri
 }
 
 /**
- * New versions from GitHub. The file is taken by the download manager of the system: it goes through the shield like
- * any other application and survives a break. Only a file signed with our own key is installed.
+ * New versions from GitHub. The file is taken past the shield, and where this network does not let there - by the
+ * download manager of the system, which goes through the shield like any other application. Only a file signed with our own key is installed.
  */
 class Updates(private val context: Context, private val fetch: (String) -> String?) {
 
@@ -228,6 +228,10 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
         val manager = context.getSystemService(DownloadManager::class.java)
         clean()
         val file = File(folder, "${release.version.filter { it.isLetterOrDigit() || it in ".-" }}.apk")
+        // The system may hold its downloads: data saver, battery, a queue of others.
+        if (straight(release, file)) return file
+        file.delete()
+        _state.update { it.copy(progress = 0f) }
         val id = manager.enqueue(
             DownloadManager.Request(Uri.parse(release.url)).setTitle("Щит AI ${release.version}")
                 .setMimeType("application/vnd.android.package-archive")
@@ -258,6 +262,38 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
             }
         }
     }
+
+    /** False when it is not possible or too slow this way. */
+    private fun straight(release: Release, file: File): Boolean = runCatching {
+        val connection = java.net.URL(release.url).openConnection() as java.net.HttpURLConnection
+        try {
+            connection.connectTimeout = 8_000
+            connection.readTimeout = 8_000
+            connection.setRequestProperty("User-Agent", "Shield-AI")
+            if (connection.responseCode != 200) return false
+            val size = connection.contentLengthLong.takeIf { it > 0 } ?: release.size
+            if (release.size > 0 && size != release.size) return false
+            val began = System.currentTimeMillis()
+            var done = 0L
+            connection.inputStream.use { input ->
+                file.outputStream().use { out ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        out.write(buffer, 0, n)
+                        done += n
+                        val spent = System.currentTimeMillis() - began
+                        if (spent > SLOW_AFTER && done * 1000 / spent < SLOW) return false
+                        if (size > 0) _state.update { it.copy(progress = (done.toFloat() / size).coerceIn(0f, 1f)) }
+                    }
+                }
+            }
+            size <= 0 || done == size
+        } finally {
+            connection.disconnect()
+        }
+    }.getOrDefault(false)
 
     private fun verify(file: File, release: Release) {
         val wrong = UpdateError("Файл повреждён или подписан не нами, установка отменена.")
@@ -333,6 +369,9 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
         private const val HOUR = 3600_000L
         private const val DAY = 24 * HOUR
         private const val STUCK = 90_000L
+        /** Bytes in a second; slower than that a server is likely to do better. */
+        private const val SLOW = 60_000L
+        private const val SLOW_AFTER = 15_000L
         private const val RESUME = 10 * 60_000L
     }
 }

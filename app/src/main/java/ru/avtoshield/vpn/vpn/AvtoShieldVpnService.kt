@@ -289,6 +289,8 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
             .addAddress(TUN_IPV4, 30)
             .addDnsServer(TUN_DNS_V4)
             .addRoute("0.0.0.0", 0)
+            // Otherwise Android takes home Wi-Fi for a paid network and holds downloads, backups and updates of all applications.
+            .setMetered(false)
 
         // Keep both address families inside the policy engine across Wi-Fi/cellular handoffs.
         builder.addAddress("fd00:111::1", 126)
