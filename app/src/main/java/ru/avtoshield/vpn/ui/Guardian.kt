@@ -100,7 +100,7 @@ fun Guardian(state: VpnState, hat: Boolean, toggle: () -> Unit) {
         val s = it.size.width / 228f
         val middle = it.positionInRoot()
         HomeFace.place = Triple(middle.x + it.size.width / 2f, middle.y + it.size.height / 2f + (if (hat) 18 else 3) * s, 75 * s)
-    }.graphicsLayer { alpha = if (HomeFace.away) 0f else 1f }.semantics {
+    }.graphicsLayer { alpha = if (HomeFace.away && !HomeFace.fromCard) 0f else 1f }.semantics {
         contentDescription = action
         stateDescription = state.title
     }.clickable(

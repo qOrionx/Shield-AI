@@ -21,6 +21,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ru.avtoshield.vpn.model.ModeOverride
 import ru.avtoshield.vpn.model.NetworkMode
 import ru.avtoshield.vpn.model.RouteKind
+import ru.avtoshield.vpn.ui.stories.NewsCard
 import ru.avtoshield.vpn.ui.theme.*
 import ru.avtoshield.vpn.vpn.VpnState
 import ru.avtoshield.vpn.widget.ServerName
@@ -51,6 +52,7 @@ fun HomeScreen(vm: MainViewModel, onToggleVpn: () -> Unit, onOpenSubscriptions: 
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        NewsCard(vm.updates)
         Guardian(visual, settings.festiveHat, onToggleVpn)
         Text(visual.title(hasServers), fontSize = 28.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
             color = if (phase == VpnState.ERROR) Rose else TextPrimary)

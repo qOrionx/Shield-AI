@@ -127,7 +127,7 @@ private fun Pen.spark(p: Pair<Float, Float>, r: Float, look: Look) {
 private fun hills(vararg points: Float) = Track { move(0f, 80f); for (i in points.indices step 2) line(points[i], points[i + 1]); line(134f, 80f); close() }
 
 /** Two small landscapes of 134 by 74. */
-private fun Pen.picture(night: Boolean, x: Float, y: Float, w: Float, h: Float, r: Float, k: Float) = pale(k * 1.6f) {
+internal fun Pen.picture(night: Boolean, x: Float, y: Float, w: Float, h: Float, r: Float, k: Float) = pale(k * 1.6f) {
     clip(card(x, y, w, h, r))
     val s = max(w / 134f, h / 74f) * mix(1.16f, 1f, k)
     move(x + w / 2, y + h / 2); size(s, s); move(-67f, -37f)
@@ -312,7 +312,7 @@ private fun reportPose(t: Float, look: Look): Pose {
         .05f * hump(part(t, 3.02f, 3.25f)) - .03f * hump(part(t, 1f, 1.25f)), if (bad > .02f) heal else 1f)
 }
 
-private fun Pen.letter(look: Look) {
+internal fun Pen.letter(look: Look) {
     val sheet = card(-34f, -24f, 68f, 48f, 9f)
     shade(sheet, 16f, 8f, SHADOW.a(look.drop * .8f))
     fill(sheet, Linear(0f, -24f, 0f, 24f, rgb(0xFFECCB), rgb(0xF3BD6B)))

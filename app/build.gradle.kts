@@ -13,8 +13,8 @@ android {
         manifestPlaceholders["appLabel"] = "@string/app_name"
         minSdk = 29
         targetSdk = 34
-        versionCode = 14
-        versionName = "0.3.3-beta"
+        versionCode = 15
+        versionName = "0.3.4-beta"
 
         // Only the build that GitHub offers can be replaced by the next one from there.
         buildConfigField("boolean", "UPDATES", "false")

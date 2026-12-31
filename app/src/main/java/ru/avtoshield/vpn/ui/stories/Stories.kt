@@ -56,8 +56,10 @@ import ru.avtoshield.vpn.engine.Updates
 import ru.avtoshield.vpn.ui.*
 import ru.avtoshield.vpn.ui.theme.*
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /** The face of the first screen: it leaves its place to tell the news and comes back. */
 object HomeFace {
@@ -66,6 +68,9 @@ object HomeFace {
     var tint: State<Color>? = null
     var open: State<Float>? = null
     var away by mutableStateOf(false)
+    /** The middle of the card of the news: the stories come out of it when they are opened again. */
+    var card by mutableStateOf<Triple<Float, Float, Float>?>(null)
+    var fromCard by mutableStateOf(false)
 }
 
 private const val DONE = 99f
@@ -114,9 +119,9 @@ private fun Stories(vm: MainViewModel, lines: List<NewsLine>, asks: Boolean, rea
         scope.launch { open.animateTo(0f, tween(if (still) 180 else 480, easing = Glide)); read() }
     }
 
-    DisposableEffect(Unit) { onDispose { HomeFace.away = false } }
+    DisposableEffect(Unit) { onDispose { HomeFace.away = false; HomeFace.fromCard = false } }
     LaunchedEffect(Unit) {
-        delay(if (still) 0 else 450) // the first screen is seen first, or there is nowhere to fly from
+        if (!HomeFace.fromCard) delay(if (still) 0 else 450) // the first screen is seen first, or there is nowhere to fly from
         HomeFace.away = true
         open.animateTo(1f, tween(if (still) 180 else 620, easing = Glide))
     }
@@ -171,7 +176,11 @@ private fun Stories(vm: MainViewModel, lines: List<NewsLine>, asks: Boolean, rea
             val clock = idle
             drawIntoCanvas { target ->
                 val pen = CanvasPen(target.nativeCanvas)
-                pen.pale(o) { pen.fill(card(0f, 0f, size.width, size.height, 0f), Linear(0f, 0f, 0f, size.height * .64f, sky(p), look.ground)) }
+                val card = HomeFace.card?.takeIf { HomeFace.fromCard }
+                val sheet = Linear(0f, 0f, 0f, size.height * .64f, sky(p), look.ground)
+                // Opened from the card, the story spreads out of it as a circle.
+                if (card != null && !still) pen.pale(part(o, 0f, .12f)) { pen.fill(circle(card.first - origin.x, card.second - origin.y, mix(card.third, hypot(size.width, size.height), o * sqrt(o))), sheet) }
+                else pen.pale(o) { pen.fill(ru.avtoshield.vpn.ui.stories.card(0f, 0f, size.width, size.height, 0f), sheet) }
                 val (top, height) = field
                 val s = min(size.width / Scene.WIDTH, height / Scene.HEIGHT)
                 val roomy = height > 120.dp.toPx() && heights.all { it > 0 }
@@ -181,7 +190,7 @@ private fun Stories(vm: MainViewModel, lines: List<NewsLine>, asks: Boolean, rea
                 val a = p.toInt().coerceIn(0, last)
                 val b = min(last, a + 1)
                 val there = if (roomy) pose(a).to(pose(b), glide((p - a).coerceIn(0f, 1f))) else null
-                val home = HomeFace.place?.let { (x, y, r) ->
+                val home = if (card != null) Pose(card.first - origin.x, card.second - origin.y, card.third, look.good, joy = 1f) else HomeFace.place?.let { (x, y, r) ->
                     Pose(x - origin.x, y - origin.y, r, HomeFace.tint?.value?.toArgb() ?: look.good, shut = 1 - (HomeFace.open?.value ?: 1f))
                 }
                 var hero = when { there == null -> home; home == null -> there; else -> home.to(there, o) } ?: return@drawIntoCanvas
@@ -194,14 +203,14 @@ private fun Stories(vm: MainViewModel, lines: List<NewsLine>, asks: Boolean, rea
                 }
                 if (roomy) for (i in lines.indices) {
                     val d = i - p
-                    val shownPart = (1 - abs(d) * if (still) 2.2f else 1.35f) * part(o, .35f, 1f) * seen
+                    val shownPart = (1 - abs(d) * if (still) 2.2f else 1.35f) * part(o, if (card != null) .6f else .35f, 1f) * seen
                     if (shownPart > 0) pen.pale(shownPart) {
                         pen.move(x0 + if (still) 0f else d * size.width * .72f, y0)
                         pen.size(s, s)
                         lines[i].scene.draw(pen, if (still) DONE else times[i], clock, look)
                     }
                 }
-                pen.pale((if (there == null) 1 - o else if (home == null) o else 1f) * if (o < 1f) 1f else seen) { pen.face(hero, look, hat, clock, o) }
+                pen.pale((if (card != null) (if (there == null) 0f else part(o, .02f, .22f)) else if (there == null) 1 - o else if (home == null) o else 1f) * if (o < 1f) 1f else seen) { pen.face(hero, look, hat, clock, if (card != null) 1f else o) }
             }
         }
 

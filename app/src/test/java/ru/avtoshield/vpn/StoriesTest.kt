@@ -68,6 +68,17 @@ class StoriesTest {
         }
     }
 
+    @Test fun `postcards change places without jumps`() {
+        var before = postcards(3f, false).associateBy { it.kind }
+        for (i in 1..1200) { // more than two full circles of the pack
+            val now = postcards(3f + i / 60f, false)
+            assertEquals(setOf(0, 1, 2), now.map { it.kind }.toSet())
+            for (c in now) before.getValue(c.kind).let { assertTrue(kotlin.math.hypot(c.x - it.x, c.y - it.y) < 7f && kotlin.math.abs(c.angle - it.angle) < .06f, "${c.kind} at $i") }
+            before = now.associateBy { it.kind }
+        }
+        for (look in listOf(Look.Night, Look.Day)) for (i in 0..300) assertEquals(0, Script().apply { postcards(i / 30f, look, false) }.depth)
+    }
+
     @Test fun `frames for the eye`() {
         val dir = System.getenv("SHIELD_FRAMES") ?: return
         val rows = listOf(
@@ -75,6 +86,8 @@ class StoriesTest {
             Scene.REPORT to listOf(.7f, 1.5f, 2.85f, 3.12f, 4.4f), Scene.CALM to listOf(.3f, .9f, 1.1f, 1.4f, 3f))
         for ((name, look) in listOf("night" to Look.Night, "day" to Look.Day)) {
             val body = rows.flatMapIndexed { y, (scene, times) -> times.mapIndexed { x, t -> "g.save();g.beginPath();g.rect(${x * 380},${y * 404},376,400);g.clip();g.translate(${x * 380},${y * 404});${frame(scene, t, look, y != 1).out}g.restore();" } }
+            val cards = listOf(.35f, 2f, 3.55f, 4.4f, 9f).mapIndexed { x, t -> "g.save();g.translate(${x * 160 + 80},60);g.beginPath();g.rect(-75,-57,150,114);g.clip();g.fillStyle='${if (look.dark) "#161E3A" else "#EAEEFF"}';g.fillRect(-75,-57,150,114);${Script().apply { postcards(t, look, x == 4) }.out}g.restore();" }
+            File(dir, "$name-cards.html").writeText("<meta charset=utf-8><body style='margin:0;background:#000'><canvas width=1600 height=240 style='width:800px'></canvas><script>const K=2,g=document.querySelector('canvas').getContext('2d'),G=(q,s)=>{s.forEach(v=>q.addColorStop(...v));return q};g.scale(2,2);g.lineCap=g.lineJoin='round';${cards.joinToString("\n")}</script>")
             File(dir, "$name.html").writeText("<meta charset=utf-8><body style='margin:0;background:#000'><canvas width=1896 height=1612></canvas><script>const K=1,g=document.querySelector('canvas').getContext('2d'),G=(q,s)=>{s.forEach(v=>q.addColorStop(...v));return q};g.lineCap=g.lineJoin='round';g.textAlign='center';g.textBaseline='middle';${body.joinToString("\n")}</script>")
         }
     }

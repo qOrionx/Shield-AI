@@ -62,6 +62,9 @@ data class Release(val version: String, val changes: List<String>, val url: Stri
             .map { it.drop(2).replace(Regex("""\[([^]]*)]\([^)]*\)"""), "$1").replace("**", "").replace("`", "").trim() }
             .filter { it.isNotEmpty() }
 
+        /** Two days from the moment of reading. A clock set back does not keep the news for ever. */
+        internal fun isRecent(readAt: Long, now: Long) = now - readAt in 0 until 2 * 24 * 3600_000L
+
         /** 0.10.0 is newer than 0.9.1, and 0.3.0 is newer than 0.3.0-beta. */
         fun isNewer(found: String, installed: String): Boolean {
             fun parts(version: String) = version.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
@@ -97,17 +100,32 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
     /** What this version has brought, until it is read. Empty after a clean installation: there is nothing to compare with. */
     val news = _news.asStateFlow()
 
+    private val _recent = MutableStateFlow(recentNews())
+    /** The same news once they are read: for two days they can be opened again from the first screen. */
+    val recent = _recent.asStateFlow()
+
+    private fun points() = Release.changes(context.resources.openRawResource(R.raw.news).bufferedReader().readText())
+
     private fun freshNews(): List<String> = runCatching {
         if (prefs.getString("read", "") == BuildConfig.VERSION_NAME) return emptyList()
         val own = context.packageManager.getPackageInfo(context.packageName, 0)
         if (own.firstInstallTime == own.lastUpdateTime) return emptyList()
-        Release.changes(context.resources.openRawResource(R.raw.news).bufferedReader().readText())
+        points()
     }.getOrDefault(emptyList())
 
+    private fun recentNews(): List<String> = runCatching {
+        if (prefs.getString("read", "") == BuildConfig.VERSION_NAME && Release.isRecent(prefs.getLong("readAt", 0L), System.currentTimeMillis())) points() else emptyList()
+    }.getOrDefault(emptyList())
+
+    /** The two days are counted from the first reading. */
     fun newsRead() {
-        prefs.edit().putString("read", BuildConfig.VERSION_NAME).apply()
+        if (prefs.getString("read", "") != BuildConfig.VERSION_NAME)
+            prefs.edit().putString("read", BuildConfig.VERSION_NAME).putLong("readAt", System.currentTimeMillis()).apply()
         _news.value = emptyList()
+        _recent.value = recentNews()
     }
+
+    fun newsAgain() { _news.value = _recent.value }
 
     /** Other builds are signed with other keys and cannot be replaced by the file from GitHub. */
     val supported = BuildConfig.UPDATES
@@ -151,6 +169,7 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
     /** The application is opened again: what was put off may be offered once more. */
     fun opened() {
         _state.update { it.copy(asked = false) }
+        _recent.value = recentNews()
         check()
     }
 

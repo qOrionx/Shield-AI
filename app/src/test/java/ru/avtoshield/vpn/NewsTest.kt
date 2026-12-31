@@ -14,7 +14,7 @@ import java.io.File
 class NewsTest {
     @Test fun `every point of this version has a picture of its own and a short title`() {
         val lines = Release.changes(File("src/main/res/raw/news.txt").readText()).map(NewsLine::of)
-        assertEquals(listOf(Scene.ADDRESS, Scene.SPEED, Scene.REPORT), lines.map { it.scene })
+        assertEquals(listOf(Scene.CALM, Scene.ADDRESS, Scene.SPEED, Scene.REPORT), lines.map { it.scene })
         assertTrue(lines.all { it.title.length <= 30 && it.text.isNotBlank() })
     }
 
@@ -23,6 +23,16 @@ class NewsTest {
         assertEquals("", line.text)
         assertEquals(Scene.SPEED, line.scene)
     }
+
+    @Test fun `the news can be watched again for two days`() {
+        val hour = 3600_000L
+        assertTrue(Release.isRecent(100 * hour, 100 * hour) && Release.isRecent(100 * hour, 147 * hour))
+        assertTrue(!Release.isRecent(100 * hour, 148 * hour) && !Release.isRecent(100 * hour, 99 * hour) && !Release.isRecent(0, 1000 * hour))
+    }
+
+    @Test fun `stories are counted in Russian`() = assertEquals(
+        listOf("Коротко", "2 истории", "5 историй", "11 историй", "21 история", "22 истории"),
+        listOf(1, 2, 5, 11, 21, 22).map { ru.avtoshield.vpn.ui.stories.storiesCount(it).substringBefore(" о ") })
 
     @Test fun `a point about something else gets the calm picture`() = assertEquals(Scene.CALM, NewsLine.of("Разное. Мелочи.").scene)
 
