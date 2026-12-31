@@ -69,6 +69,7 @@ object HomeFace {
 }
 
 private const val DONE = 99f
+private const val ASK = "Если что-то сломается, Щит сам расскажет об этом тому, кто его чинит. Без сайтов и переписки."
 private val Glide = Easing { glide(it) }
 
 /** What this version has brought, once after an update. */
@@ -237,7 +238,7 @@ private fun Stories(vm: MainViewModel, lines: List<NewsLine>, asks: Boolean, rea
                             }
                         }
                         Text(line.title, Modifier.follow(0), fontSize = capped(31f, 1.15f), lineHeight = capped(37f, 1.15f), fontWeight = FontWeight.Bold, letterSpacing = (-.5).sp, color = TextPrimary)
-                        if (line.text.isNotBlank()) Text(if (question && told) "$WHAT $NOT $HOW" else line.text, Modifier.follow(1).padding(top = 10.dp),
+                        if (line.text.isNotBlank()) Text(if (!question) line.text else if (told) "$WHAT $NOT $HOW" else ASK, Modifier.follow(1).padding(top = 10.dp),
                             fontSize = if (told) 15.sp else 17.sp, lineHeight = if (told) 21.sp else 25.sp, color = TextSecondary)
                         if (question) TextButton({ told = !told }, Modifier.follow(2).offset(x = (-12).dp).heightIn(min = 48.dp)) {
                             Text(if (told) "Свернуть" else "Что именно уйдёт", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)

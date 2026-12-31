@@ -94,25 +94,29 @@ private fun Pen.wave(x: Float, y: Float, r: Float, k: Float, color: Int) {
     stroke(circle(x, y, r * mix(.85f, 1.75f, ease(k))), mix(5f, .6f, k), Flat(color.a(.6f * (1 - k).pow(1.5f))))
 }
 
-/** A soft tail behind a flying light. */
+/** A soft tail behind a flying light: one narrowing ribbon, separate pieces would show as ripples. */
 private fun Pen.tail(way: (Float) -> Pair<Float, Float>, t: Float, step: Float, r: Float, color: Int, alpha: Float) {
-    var q = way(t)
-    for (i in 1..28) {
+    val points = ArrayList<Pair<Float, Float>>()
+    for (i in 0..28) {
         val p = way(t - i * step)
-        val k = 1 - i / 28f
-        val dx = p.first - q.first
-        val dy = p.second - q.second
-        val d = hypot(dx, dy)
-        if (d > .05f) {
-            // Narrow slabs side by side: round ends would show as beads.
-            val w = r * mix(.12f, .9f, k)
-            val nx = -dy / d * w
-            val ny = dx / d * w
-            fill(Track { move(q.first + nx, q.second + ny); line(p.first + nx + dx * .08f, p.second + ny + dy * .08f); line(p.first - nx + dx * .08f, p.second - ny + dy * .08f); line(q.first - nx, q.second - ny); close() },
-                Flat(color.a(alpha * k * k)))
-        }
-        q = p
+        if (points.isEmpty() || hypot(p.first - points.last().first, p.second - points.last().second) > 1f) points += p
     }
+    if (points.size < 3) return
+    val sides = points.indices.map { i ->
+        val a = points[max(0, i - 1)]
+        val b = points[minOf(points.lastIndex, i + 1)]
+        val d = max(.01f, hypot(b.first - a.first, b.second - a.second))
+        val w = r * mix(.9f, .1f, i / points.lastIndex.toFloat())
+        Pair(-(b.second - a.second) / d * w, (b.first - a.first) / d * w)
+    }
+    val ribbon = Track {
+        points.forEachIndexed { i, p -> val x = p.first + sides[i].first; val y = p.second + sides[i].second; if (i == 0) move(x, y) else line(x, y) }
+        for (i in points.indices.reversed()) line(points[i].first - sides[i].first, points[i].second - sides[i].second)
+        close()
+    }
+    val (x0, y0) = points.first()
+    val (x1, y1) = points.last()
+    fill(ribbon, Linear(x0, y0, x1, y1, color.a(alpha), color.a(alpha * .3f), color.a(0f)))
 }
 
 private fun Pen.spark(p: Pair<Float, Float>, r: Float, look: Look) {
