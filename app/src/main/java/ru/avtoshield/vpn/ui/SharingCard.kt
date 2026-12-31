@@ -10,12 +10,9 @@ import android.provider.Settings
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import ru.avtoshield.vpn.ui.theme.*
 
 @Composable
@@ -39,54 +36,51 @@ fun SharingCard(vm: MainViewModel) {
         }
     }
     val active = info.address.isNotBlank()
-    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = SurfaceDark)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Раздача VPN", Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                Switch(active, { vm.toggleShare(it) }, enabled = running)
-            }
-            Text("Включите VPN с сервером и точку доступа Wi-Fi. Подключайте только свои устройства.", fontSize = 13.sp, color = TextSecondary)
-            OutlinedButton(onClick = {
-                runCatching { context.startActivity(Intent("android.settings.TETHER_SETTINGS")) }
-                    .onFailure { context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) }
-            }) { Text("Настроить точку доступа") }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Умная точка доступа", Modifier.weight(1f))
-                Switch(settings.smartSharing, { v -> vm.updateSettings { it.copy(smartSharing = v) } }, enabled = !active)
-            }
-            Text(if (settings.smartSharing) "WireGuard · отдельный туннель и выбор сервера для каждого гостя."
-                else "Обычный HTTP-прокси. Вводится в настройках сети гостя.", color = TextSecondary, fontSize = 13.sp)
-            if (info.error.isNotBlank()) Text(info.error, color = Amber)
-            if (active && info.profiles.isNotEmpty()) {
-                Text("Шлюз  " + info.address, color = Emerald)
-                Text("Сохраните файл для каждого устройства и импортируйте в WireGuard один раз. Подключитесь к этой Wi-Fi сети и включите туннель. Если адрес шлюза изменится, обновите Endpoint.", fontSize = 13.sp)
-                Button({ showCode = true }, Modifier.fillMaxWidth()) { Text("QR-код для телефона") }
-                if (showCode) PairingCode(info.profiles.first()) { showCode = false }
-                listOf("Android", "Computer").forEachIndexed { index, name ->
-                    OutlinedButton(onClick = {
-                        slot = index
-                        save.launch("Shield-$name.conf")
-                    }, modifier = Modifier.fillMaxWidth()) {
-                        Text((if (index == 0) "Телефон" else "Ноутбук") + "  ·  " + volume(info.totals.getOrNull(index) ?: 0L) + "  ↓")
-                    }
-                }
-                Text("Файл содержит приватный ключ. Удалите копию после импорта.", fontSize = 12.sp, color = Amber)
-                if (notice.isNotBlank()) Text(notice)
-            } else if (active) {
-                Text("HTTP-прокси   ${info.address}:8181", color = Emerald)
-                Text("Логин  shield   ·   ${info.password}")
-                Text("Только для приложений с поддержкой прокси. UDP не передаётся.", fontSize = 13.sp)
-            }
-            if (!active && settings.guestSeeds.isNotEmpty()) {
-                if (confirmReset) AlertDialog(onDismissRequest = { confirmReset = false },
-                    title = { Text("Отключить старые профили?") },
-                    text = { Text("После сброса нужно будет заново подключить гостей. Пароль прокси тоже изменится.") },
-                    confirmButton = { TextButton({ vm.updateSettings { it.copy(guestSeeds = emptyList()) }; confirmReset = false }) { Text("Сбросить", color = Rose) } },
-                    dismissButton = { TextButton({ confirmReset = false }) { Text("Отмена") } })
-                TextButton(onClick = { confirmReset = true }) {
-                    Text("Отозвать гостевые профили", color = Rose)
-                }
+    Hint("Включите VPN и точку доступа Wi‑Fi. Подключайте только свои устройства.")
+    Spacer(Modifier.height(16.dp))
+    Group {
+        SwitchItem("Раздавать VPN", active, { vm.toggleShare(it) }, line = false, enabled = running, note = if (running) "" else "Сначала включите VPN")
+        SwitchItem("Умная точка доступа", settings.smartSharing, { v -> vm.updateSettings { it.copy(smartSharing = v) } }, enabled = !active,
+            note = if (settings.smartSharing) "Через WireGuard, у каждого гостя свой туннель" else "Обычный прокси, вводится в настройках сети гостя")
+        Item("Настроить точку доступа", arrow = true, onClick = {
+            runCatching { context.startActivity(Intent("android.settings.TETHER_SETTINGS")) }
+                .onFailure { context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) }
+        })
+    }
+    if (info.error.isNotBlank()) Hint(info.error, Amber)
+    if (active && info.profiles.isNotEmpty()) {
+        GroupTitle("Гости")
+        Hint("Гость один раз сохраняет профиль в WireGuard, подключается к вашей сети Wi‑Fi и включает туннель. Если адрес шлюза изменится, его нужно поправить и в профиле.")
+        Spacer(Modifier.height(12.dp))
+        Group {
+            Item("Шлюз", line = false, value = info.address, valueColor = Emerald)
+            listOf("Android" to "Телефон", "Computer" to "Ноутбук").forEachIndexed { index, (name, title) ->
+                Item(title, note = "Сохранить профиль", value = volume(info.totals.getOrNull(index) ?: 0L) + " ↓", arrow = true, onClick = {
+                    slot = index
+                    save.launch("Shield-$name.conf")
+                })
             }
         }
+        Spacer(Modifier.height(16.dp))
+        MainButton("QR-код для телефона") { showCode = true }
+        if (showCode) PairingCode(info.profiles.first()) { showCode = false }
+        Hint("В профиле лежит личный ключ. После импорта удалите файл.", Amber)
+        if (notice.isNotBlank()) Hint(notice)
+    } else if (active) {
+        GroupTitle("Для настроек гостя")
+        Group {
+            Item("Прокси", line = false, value = "${info.address}:8181")
+            Item("Логин", value = "shield")
+            Item("Пароль", value = info.password)
+        }
+        Hint("Работает только в приложениях, которые умеют прокси. Звонки и игры через него не идут.")
+    }
+    if (!active && settings.guestSeeds.isNotEmpty()) {
+        if (confirmReset) AlertDialog(onDismissRequest = { confirmReset = false },
+            title = { Text("Отключить старые профили?") },
+            text = { Text("Гостей придётся подключить заново. Пароль прокси тоже изменится.") },
+            confirmButton = { TextButton({ vm.updateSettings { it.copy(guestSeeds = emptyList()) }; confirmReset = false }) { Text("Отключить", color = Rose) } },
+            dismissButton = { TextButton({ confirmReset = false }) { Text("Отмена") } })
+        SecondButton("Отключить всех гостей", color = Rose) { confirmReset = true }
     }
 }

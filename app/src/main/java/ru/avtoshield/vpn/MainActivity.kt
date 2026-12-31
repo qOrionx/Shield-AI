@@ -23,6 +23,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -34,7 +35,7 @@ import ru.avtoshield.vpn.ui.MainViewModel
 import ru.avtoshield.vpn.ui.ServersScreen
 import ru.avtoshield.vpn.ui.SettingsLogScreen
 import ru.avtoshield.vpn.ui.theme.AvtoShieldTheme
-import ru.avtoshield.vpn.ui.theme.BgDark
+import ru.avtoshield.vpn.ui.theme.Ground
 import ru.avtoshield.vpn.vpn.BackgroundWork
 
 class MainActivity : ComponentActivity() {
@@ -66,10 +67,13 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) (application as AvtoShieldApp).updates.opened()
 
         setContent {
-            AvtoShieldTheme {
+            val settings by vm.settings.collectAsState()
+            AvtoShieldTheme(settings.theme) {
                 ru.avtoshield.vpn.ui.OfferDialog(vm)
                 ru.avtoshield.vpn.ui.UpdateDialog((application as AvtoShieldApp).updates)
                 var tab by rememberSaveable { mutableIntStateOf(0) }
+                var page by rememberSaveable { mutableStateOf("") }
+                val addSubscription = { page = ru.avtoshield.vpn.ui.ADD_SUBSCRIPTION; tab = 3 }
 
                 val vpnPermissionLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.StartActivityForResult()
@@ -137,9 +141,9 @@ class MainActivity : ComponentActivity() {
                 )
 
                 Scaffold(
-                    containerColor = BgDark,
+                    containerColor = Ground,
                     bottomBar = {
-                        ru.avtoshield.vpn.ui.NavigationDock(tabs, tab) { tab = it }
+                        ru.avtoshield.vpn.ui.NavigationDock(tabs, tab) { page = ""; tab = it }
                     }
                 ) { innerPadding ->
                     Box(
@@ -151,11 +155,12 @@ class MainActivity : ComponentActivity() {
                             0 -> HomeScreen(
                                 vm = vm,
                                 onToggleVpn = requestToggleVpn,
-                                onOpenSubscriptions = { tab = 3 }
+                                onOpenSubscriptions = { if (vm.subscriptions.value.isEmpty()) addSubscription() else tab = 3 },
+                                onOpenApps = { tab = 1 }
                             )
                             1 -> AppsScreen(vm = vm)
-                            2 -> ServersScreen(vm = vm)
-                            3 -> SettingsLogScreen(vm = vm)
+                            2 -> ServersScreen(vm = vm, onOpenSubscriptions = addSubscription)
+                            3 -> SettingsLogScreen(vm = vm, page = page) { page = it }
                         }
                     }
                 }

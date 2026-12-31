@@ -36,7 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import ru.avtoshield.vpn.ui.theme.AvtoShieldTheme
-import ru.avtoshield.vpn.ui.theme.BgDark
+import ru.avtoshield.vpn.ui.theme.Ground
 import ru.avtoshield.vpn.ui.theme.TextPrimary
 import ru.avtoshield.vpn.ui.theme.TextSecondary
 import ru.avtoshield.vpn.vpn.VpnState
@@ -52,9 +52,9 @@ class WidgetSetupActivity : ComponentActivity() {
         val sample = WidgetData(VpnState.ONLINE, "🇸🇪 ⚡ ⭐ LTE 1", SystemClock.elapsedRealtime() - 754_000L, 86, true, true, "Мобильная сеть", "4.2 МБ/с", "310 КБ/с", "1.3 ГБ")
 
         setContent {
-            AvtoShieldTheme {
+            AvtoShieldTheme((application as ru.avtoshield.vpn.AvtoShieldApp).brain.settings.value.theme) {
                 var options by remember { mutableStateOf(WidgetOptions.of(this, id)) }
-                Surface(color = BgDark) {
+                Surface(color = Ground) {
                     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(20.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)) {

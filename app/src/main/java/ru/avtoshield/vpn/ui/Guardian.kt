@@ -37,10 +37,10 @@ fun Guardian(state: VpnState, hat: Boolean, toggle: () -> Unit) {
     val awake = state != VpnState.OFF && state != VpnState.STOPPING
     val open = animateFloatAsState(if (awake) 1f else 0f, tween(440), label = "wake")
     val tint = animateColorAsState(when (state) {
-        VpnState.ERROR -> Rose
-        VpnState.RECOVERING -> Amber
-        VpnState.ONLINE -> Emerald
-        else -> Indigo
+        VpnState.ERROR -> palette.faceBad
+        VpnState.RECOVERING -> palette.faceWorried
+        VpnState.ONLINE -> palette.faceGood
+        else -> palette.faceCalm
     }, tween(420), label = "rim")
     suspend fun jump() {
         bounce.snapTo(0f)
@@ -109,7 +109,7 @@ fun Guardian(state: VpnState, hat: Boolean, toggle: () -> Unit) {
                 val dx = x + 7f * sin(t * .81f + phase)
                 val dist = hypot(dx, y - 18f)
                 val alpha = ((112f - abs(y)) / 22f).coerceIn(0f,1f)
-                if (dist > 79f) drawCircle(Color(0xFFDCEFFF).copy(alpha=.72f*alpha),
+                if (dist > 79f) drawCircle(palette.snow.copy(alpha=.72f*alpha),
                     s * radius, center + Offset(dx*s, y*s))
             }
         }
@@ -120,7 +120,7 @@ fun Guardian(state: VpnState, hat: Boolean, toggle: () -> Unit) {
             drawCircle(Brush.radialGradient(listOf(Color.Transparent, ink.copy(alpha = 0.10f), Color.Transparent),
                 center = Offset.Zero, radius = 111f), 111f, Offset.Zero)
             for (i in 1..5) drawCircle(ink.copy(alpha = 0.033f), 75f, Offset.Zero, style = Stroke(3f + i * 3f))
-            drawCircle(Brush.linearGradient(listOf(ink, Color.White, ink, ink.copy(alpha = .64f)),
+            drawCircle(Brush.linearGradient(listOf(ink, palette.shine, ink, ink.copy(alpha = .64f)),
                 Offset(-68f,-70f),Offset(45f,77f)),75f,Offset.Zero,style = Stroke(3.2f))
             val moving = state == VpnState.STARTING || state == VpnState.SEARCHING
             if (moving) drawArc(ink, t * 170, 61f, false, Offset(-84f,-84f), Size(168f,168f), style = Stroke(3f,cap=StrokeCap.Round))

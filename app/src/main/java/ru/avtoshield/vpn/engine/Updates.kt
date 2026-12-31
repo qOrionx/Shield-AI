@@ -93,6 +93,22 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
     private val busy = AtomicBoolean()
     private val prefs by lazy { context.getSharedPreferences("updates", Context.MODE_PRIVATE) }
 
+    private val _news = MutableStateFlow(freshNews())
+    /** What this version has brought, until it is read. Empty after a clean installation: there is nothing to compare with. */
+    val news = _news.asStateFlow()
+
+    private fun freshNews(): List<String> = runCatching {
+        if (prefs.getString("read", "") == BuildConfig.VERSION_NAME) return emptyList()
+        val own = context.packageManager.getPackageInfo(context.packageName, 0)
+        if (own.firstInstallTime == own.lastUpdateTime) return emptyList()
+        Release.changes(context.resources.openRawResource(R.raw.news).bufferedReader().readText())
+    }.getOrDefault(emptyList())
+
+    fun newsRead() {
+        prefs.edit().putString("read", BuildConfig.VERSION_NAME).apply()
+        _news.value = emptyList()
+    }
+
     /** Other builds are signed with other keys and cannot be replaced by the file from GitHub. */
     val supported = BuildConfig.UPDATES
 

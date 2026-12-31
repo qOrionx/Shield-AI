@@ -61,20 +61,20 @@ class WhitelistDetector(
                     DetectionResult(
                         NetworkMode.WHITELIST,
                         changed = false,
-                        reason = "БС активны (RU ${sample.ruOkCount}/${sample.ruTotal}, зарубеж ${sample.globalOkCount}/${sample.globalTotal})"
+                        reason = "Белые списки включены (Россия ${sample.ruOkCount}/${sample.ruTotal}, мир ${sample.globalOkCount}/${sample.globalTotal})"
                     )
                 } else if (wlStreak >= effEnter) {
                     currentDetectedMode = NetworkMode.WHITELIST
                     DetectionResult(
                         NetworkMode.WHITELIST,
                         changed = true,
-                        reason = "RU живы (${sample.ruOkCount}/${sample.ruTotal}), зарубеж недоступен (0/${sample.globalTotal})"
+                        reason = "российские сайты отвечают (${sample.ruOkCount}/${sample.ruTotal}), мировые нет (0/${sample.globalTotal})"
                     )
                 } else {
                     DetectionResult(
                         currentDetectedMode,
                         changed = false,
-                        reason = "подтверждение БС ($wlStreak/$effEnter)"
+                        reason = "подтверждение белых списков ($wlStreak/$effEnter)"
                     )
                 }
             }
@@ -86,7 +86,7 @@ class WhitelistDetector(
                     DetectionResult(
                         NetworkMode.NORMAL,
                         changed = false,
-                        reason = "обычная сеть (global ${sample.globalOkCount}/${sample.globalTotal}, RU ${sample.ruOkCount}/${sample.ruTotal})"
+                        reason = "обычная сеть (мир ${sample.globalOkCount}/${sample.globalTotal}, Россия ${sample.ruOkCount}/${sample.ruTotal})"
                     )
                 } else if (normalStreak >= effExit) {
                     currentDetectedMode = NetworkMode.NORMAL
@@ -99,7 +99,7 @@ class WhitelistDetector(
                     DetectionResult(
                         currentDetectedMode,
                         changed = false,
-                        reason = "проверка выхода из БС ($normalStreak/$effExit)"
+                        reason = "проверка выхода из белых списков ($normalStreak/$effExit)"
                     )
                 }
             }

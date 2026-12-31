@@ -30,7 +30,7 @@ class WhitelistDetectorTest {
         val r3 = detector.evaluate(wlSample)
         assertEquals(NetworkMode.WHITELIST, r3.mode)
         assertFalse(r3.changed)
-        assertTrue(r3.reason.contains("БС активны"))
+        assertTrue(r3.reason.contains("Белые списки включены"))
 
         // Offline sample keeps WHITELIST (no flapping)
         val off = detector.evaluate(WhitelistDetector.MatrixSample(0, 4, 0, 3))

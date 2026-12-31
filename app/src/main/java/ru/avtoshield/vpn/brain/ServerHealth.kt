@@ -185,7 +185,7 @@ class ServerHealth(private val okTtlMs: Long = 15 * 60_000L, private val failTtl
          */
         fun checkOrder(
             servers: List<ServerEntry>, whitelist: Boolean, operator: String = "",
-            expired: Set<String> = emptySet(), first: List<String> = emptyList(), isDead: (String) -> Boolean
+            expired: Set<String> = emptySet(), first: List<String> = emptyList(), proven: Set<String> = emptySet(), isDead: (String) -> Boolean
         ): List<ServerEntry> {
             // 0 - made for this kind of network, 1 - bridges, 2 - the rest.
             fun tier(s: ServerEntry) = when {
@@ -195,12 +195,13 @@ class ServerHealth(private val okTtlMs: Long = 15 * 60_000L, private val failTtl
             }
             // Servers are checked at the same time as they are sorted: a mark that changes halfway breaks the sorting.
             val dead = servers.mapNotNullTo(HashSet()) { s -> s.key.takeIf(isDead) }
-            // 0 - worked here last time, 1 - ordinary, 2 - the subscription has ended, 3 - has just failed.
+            // 0 - worked here last time, 1 - answered in the last full check, 2 - ordinary, 3 - the subscription has ended, 4 - has just failed.
             fun group(s: ServerEntry) = when {
-                s.key in dead -> 3
+                s.key in dead -> 4
                 s.key in first -> 0
-                s.subscriptionId in expired -> 2
-                else -> 1
+                s.subscriptionId in expired -> 3
+                s.key in proven -> 1
+                else -> 2
             }
             val sameAddress = HashMap<String, Int>()
             val sameSource = HashMap<String, Int>()

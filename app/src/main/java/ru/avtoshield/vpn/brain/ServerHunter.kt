@@ -28,6 +28,7 @@ class ServerHunter(
     suspend fun hunt(
         servers: List<ServerEntry>, whitelist: Boolean, enough: Int = 5,
         operator: String = "", expired: Set<String> = emptySet(), first: List<String> = emptyList(), limit: Int = Int.MAX_VALUE,
+        proven: Set<String> = emptySet(),
         stillValid: () -> Boolean = { true }, onFirst: (ServerEntry) -> Unit = {}
     ): Int = coroutineScope {
         var found = 0
@@ -56,7 +57,7 @@ class ServerHunter(
             }
             return asked < limit
         }
-        val order = ServerHealth.checkOrder(servers, whitelist, operator, expired, first) { health.isDead(it) }
+        val order = ServerHealth.checkOrder(servers, whitelist, operator, expired, first, proven) { health.isDead(it) }
         for (batch in order.chunked(TCP_BATCH)) {
             val open = openPorts(batch.filter { !it.udp }.mapTo(LinkedHashSet()) { it.address to it.port })
             if (!stillValid()) return@coroutineScope found
@@ -69,9 +70,9 @@ class ServerHunter(
     }
 
     /** Checks every server and leaves marks, [onDone] hears how many more are done. */
-    suspend fun checkAll(servers: List<ServerEntry>, stillValid: () -> Boolean, onDone: (Int) -> Unit) = coroutineScope {
-        val pool = Dispatchers.IO.limitedParallelism(ALL_BATCH)
-        for (batch in servers.filter { it.supported }.chunked(TCP_BATCH)) {
+    suspend fun checkAll(servers: List<ServerEntry>, stillValid: () -> Boolean, atOnce: Int = ALL_BATCH, onDone: (Int) -> Unit) = coroutineScope {
+        val pool = Dispatchers.IO.limitedParallelism(atOnce)
+        for (batch in servers.filter { it.supported }.chunked(minOf(TCP_BATCH, atOnce * 2))) {
             val open = openPorts(batch.filter { !it.udp }.mapTo(LinkedHashSet()) { it.address to it.port })
             val (reachable, closed) = batch.partition { it.udp || (it.address to it.port) in open }
             if (!stillValid()) return@coroutineScope
@@ -91,12 +92,12 @@ class ServerHunter(
 
     /** Servers that this network does not let to, checked through one that works. Failures leave the marks as they are. */
     suspend fun through(
-        servers: List<ServerEntry>, enough: Int = Int.MAX_VALUE, stillValid: () -> Boolean, onDone: (Int) -> Unit = {},
+        servers: List<ServerEntry>, enough: Int = Int.MAX_VALUE, stillValid: () -> Boolean, atOnce: Int = THROUGH_BATCH, onDone: (Int) -> Unit = {},
         ask: (ServerEntry) -> Timing?
     ): Int = coroutineScope {
-        val pool = Dispatchers.IO.limitedParallelism(THROUGH_BATCH)
+        val pool = Dispatchers.IO.limitedParallelism(atOnce)
         var found = 0
-        for (group in servers.chunked(if (enough == Int.MAX_VALUE) THROUGH_BATCH * 4 else PROBE_BATCH)) {
+        for (group in servers.chunked(if (enough == Int.MAX_VALUE) atOnce * 4 else PROBE_BATCH)) {
             val results = group.map { s -> async(pool) { (s to if (stillValid()) ask(s) else null).also { onDone(1) } } }.awaitAll()
             if (!stillValid()) break
             for ((s, t) in results) if (t != null) { health.ok(s.key, t.openMs, t.pingMs, through = true); found++ }
@@ -151,8 +152,8 @@ class ServerHunter(
         private const val FINALISTS = 5
         private const val TCP_BATCH = 96
         private const val PROBE_BATCH = 10
-        private const val ALL_BATCH = 48
-        private const val THROUGH_BATCH = 24
+        const val ALL_BATCH = 48
+        const val THROUGH_BATCH = 24
         private const val HOPELESS = 5
         private const val LAST_CHANCE = 60
         private const val BLIND = 30

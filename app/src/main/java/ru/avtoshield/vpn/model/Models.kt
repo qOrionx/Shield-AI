@@ -223,11 +223,14 @@ data class BrainLogEntry(
     val message: String
 )
 
+enum class ThemeChoice { DARK, LIGHT, SYSTEM }
+
 @Serializable
 data class AppSettings(
     val smartSharing: Boolean = true,
     val guestSeeds: List<String> = emptyList(),
     val festiveHat: Boolean = true,
+    val theme: ThemeChoice = ThemeChoice.DARK,
     val modeOverride: ModeOverride = ModeOverride.AUTO,
     val rootNfqwsEnabled: Boolean = false,
     val nfqwsBinaryPath: String = "/data/local/tmp/nfqws",
@@ -266,5 +269,7 @@ data class PersistedState(
     val dpiStrategies: Map<String, DpiStrategyRecord> = emptyMap(),
     val settings: AppSettings = AppSettings(),
     /** Servers that worked last time, by network. */
-    val lastGood: Map<String, List<String>> = emptyMap()
+    val lastGood: Map<String, List<String>> = emptyMap(),
+    /** When all servers were checked last, by network. */
+    val checkedAt: Map<String, Long> = emptyMap()
 )

@@ -69,7 +69,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             delay(1000)
             val now = SystemClock.elapsedRealtime()
             val current = app.goCore.traffic()
-            fun rate(bytes: Long) = volume(bytes.coerceAtLeast(0) * 1000 / (now - at).coerceAtLeast(1)) + "/с"
+            fun rate(bytes: Long) = speed(bytes.coerceAtLeast(0) * 1000 / (now - at).coerceAtLeast(1))
             emit(Traffic(rate(current.first - before.first), rate(current.second - before.second),
                 volume(current.first + current.second)))
             before = current
@@ -195,6 +195,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 }
 
 data class Traffic(val down: String = "—", val up: String = "—", val bytes: String = "—")
+
+/** Megabits, as operators and speed tests count. */
+fun speed(bytesPerSecond: Long): String {
+    val mbit = bytesPerSecond * 8 / 1e6
+    return (if (mbit < 0.05) "0" else if (mbit < 9.95) String.format(java.util.Locale("ru"), "%.1f", mbit) else "%.0f".format(mbit)) + " Мбит/с"
+}
 
 fun volume(bytes: Long): String = when {
     bytes >= 1073741824L -> "%.1f ГБ".format(bytes / 1073741824.0)

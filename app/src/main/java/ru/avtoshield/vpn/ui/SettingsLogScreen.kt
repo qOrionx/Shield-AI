@@ -1,491 +1,338 @@
 package ru.avtoshield.vpn.ui
 
+import android.content.ClipboardManager
 import android.content.Intent
-import androidx.compose.runtime.rememberCoroutineScope
-import kotlinx.coroutines.launch
-import androidx.compose.material3.AlertDialog
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.material3.TextButton
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
-import ru.avtoshield.vpn.model.SubscriptionConfig
-import androidx.core.net.toUri
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import ru.avtoshield.vpn.vpn.BackgroundWork
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.net.toUri
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
 import ru.avtoshield.vpn.BuildConfig
-import ru.avtoshield.vpn.ui.theme.Amber
-import ru.avtoshield.vpn.ui.theme.BorderDark
-import ru.avtoshield.vpn.ui.theme.Emerald
-import ru.avtoshield.vpn.ui.theme.Indigo
-import ru.avtoshield.vpn.ui.theme.Rose
-import ru.avtoshield.vpn.ui.theme.SurfaceDark
-import ru.avtoshield.vpn.ui.theme.TextPrimary
-import ru.avtoshield.vpn.ui.theme.TextSecondary
+import ru.avtoshield.vpn.model.SubscriptionConfig
+import ru.avtoshield.vpn.model.ThemeChoice
+import ru.avtoshield.vpn.ui.theme.*
+import ru.avtoshield.vpn.vpn.BackgroundWork
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/** Rare things have pages of their own, so that the first one stays short. */
+private const val MAIN = ""
+private const val ADD = "add"
+private const val SHARE = "share"
+private const val MODEM = "modem"
+private const val EXPERT = "expert"
+private const val SPEEDUP = "speedup"
+private const val LOG = "log"
+private const val SUBSCRIPTION = "subscription:"
+
 @Composable
-fun SettingsLogScreen(vm: MainViewModel) {
-    var errorsOnly by remember { mutableStateOf(false) }
-    val subs by vm.subscriptions.collectAsState()
-    val settings by vm.settings.collectAsState()
-    val rootAvailable by vm.rootAvailable.collectAsState()
-    val logs by vm.logs.collectAsState()
-    val context = LocalContext.current
-
-    var section by remember { mutableIntStateOf(0) }
-    var subName by remember { mutableStateOf("") }
-    var subUrl by remember { mutableStateOf("") }
-    var sendHwid by remember { mutableStateOf(true) }
-    val refreshing by vm.refreshing.collectAsState()
-    val scope = rememberCoroutineScope()
-    var saving by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var showImport by remember { mutableStateOf(false) }
-    var pending by remember { mutableStateOf<SubscriptionConfig?>(null) }
-
-    pending?.let { sub ->
-        AlertDialog(
-            onDismissRequest = { pending = null },
-            title = { Text("Удалить «${subscriptionName(sub.name)}»?") },
-            text = { Text("Серверы из других подписок останутся в списке.") },
-            confirmButton = {
-                TextButton(onClick = { vm.removeSubscription(sub.id); pending = null }) {
-                    Text("Удалить", color = Rose)
-                }
-            },
-            dismissButton = { TextButton(onClick = { pending = null }) { Text("Отмена") } }
-        )
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 12.dp)
-    ) {
-        Text("Настройки", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
-        Spacer(Modifier.height(10.dp))
-
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = section == 0, onClick = { section = 0 }, label = { Text("Подписки") })
-            FilterChip(selected = section == 1, onClick = { section = 1 }, label = { Text("Система") })
-            FilterChip(selected = section == 2, onClick = { section = 2 }, label = { Text("Журнал (${logs.size})") })
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        when (section) {
-            0 -> LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
-                        border = BorderStroke(1.dp, BorderDark)
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
-                            Button(onClick = {
-                                val clip = context.getSystemService(android.content.ClipboardManager::class.java).primaryClip
-                                vm.offer(clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty())
-                            }, modifier = Modifier.fillMaxWidth()) { Text("Вставить из буфера") }
-                            Text("Скопируйте в Telegram сообщение со ссылкой или сервером, остальное Щит AI определит сам.",
-                                fontSize = 12.sp, color = TextSecondary)
-                            Spacer(Modifier.height(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                listOf("По ссылке", "Из текста").forEachIndexed { index, label ->
-                                    FilterChip(
-                                        enabled = !saving, selected = showImport == (index == 1),
-                                        onClick = { showImport = index == 1; error = null },
-                                        label = { Text(label) }
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.height(8.dp))
-                            OutlinedTextField(
-                                enabled = !saving, value = subName,
-                                onValueChange = { subName = it },
-                                label = { Text("Название (необязательно)") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            OutlinedTextField(
-                                enabled = !saving, value = subUrl,
-                                onValueChange = { subUrl = it; error = null },
-                                label = { Text(if (showImport) "JSON, Base64 или vless://" else "Ссылка на подписку") },
-                                singleLine = !showImport,
-                                visualTransformation = if (showImport) VisualTransformation.None else PasswordVisualTransformation(),
-                                minLines = if (showImport) 3 else 1,
-                                maxLines = if (showImport) 6 else 1,
-                                isError = error != null,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            error?.let { Text(it, color = Rose, fontSize = 13.sp) }
-                            if (!showImport) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text("Отправлять ID устройства (HWID)", Modifier.weight(1f), fontSize = 13.sp)
-                                    Switch(enabled = !saving, checked = sendHwid, onCheckedChange = { sendHwid = it })
-                                }
-                            }
-                            Spacer(Modifier.height(8.dp))
-                            Button(
-                                enabled = !saving && subUrl.isNotBlank(),
-                                onClick = {
-                                    saving = true
-                                    scope.launch {
-                                        try {
-                                            val ok = vm.saveSubscription(subName.trim(), subUrl, showImport, sendHwid)
-                                            error = when {
-                                                ok -> { subName = ""; subUrl = ""; null }
-                                                showImport -> "Серверы не найдены. Проверьте формат списка."
-                                                subs.any { it.url == subUrl.trim() } -> "Эта подписка уже добавлена."
-                                                else -> "Укажите адрес HTTP(S). Для vless:// выберите «Из текста»."
-                                            }
-                                        } catch (_: java.io.IOException) {
-                                            error = "Не удалось записать данные. Проверьте место на устройстве."
-                                        } finally {
-                                            saving = false
-                                        }
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) { Text(if (saving) "Сохранение…" else if (showImport) "Импортировать" else "Добавить подписку") }
-                        }
-                    }
-                }
-
-                if (subs.any { it.url.isNotBlank() }) {
-                    item {
-                        OutlinedButton(
-                            onClick = { vm.refreshAllSubscriptions() },
-                            enabled = refreshing.isEmpty(),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (refreshing.isEmpty()) "Обновить все подписки" else "Обновление…")
-                        }
-                    }
-                }
-
-                items(subs, key = { it.id }) { s ->
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
-                        border = BorderStroke(1.dp, if (s.lastError.isNotBlank()) Rose else BorderDark)
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(subscriptionName(s.name), fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                                    val source = when {
-                                        s.id in refreshing -> "Обновление…"
-                                        s.url.isBlank() -> "Из текста"
-                                        s.sendHwid -> "HWID включён"
-                                        else -> "HWID выключен"
-                                    }
-                                    Text("Серверов: ${s.serverCount} · $source", fontSize = 12.sp, color = TextSecondary)
-                                    if (s.expireEpochSec > 0) {
-                                        val until = SimpleDateFormat("dd.MM.yyyy", androidx.compose.ui.platform.LocalConfiguration.current.locales[0]).format(Date(s.expireEpochSec * 1000))
-                                        Text("До $until", fontSize = 12.sp, color = TextSecondary)
-                                    }
-                                    if (s.totalBytes > 0) Text("Осталось " + volume((s.totalBytes - s.downloadBytes - s.uploadBytes).coerceAtLeast(0)), fontSize = 12.sp)
-                                    if (s.downloadBytes > 0) {
-                                        val gb = s.downloadBytes / (1024.0 * 1024.0 * 1024.0)
-                                        Text("Трафик: ${"%.1f".format(gb)} ГБ", fontSize = 11.sp, color = TextSecondary)
-                                    }
-                                    if (s.lastError.isNotBlank()) {
-                                        Text(s.lastError, fontSize = 12.sp, color = Rose)
-                                    }
-                                }
-                                if (s.url.isNotBlank()) Switch(enabled = s.id !in refreshing, checked = s.sendHwid, onCheckedChange = { vm.toggleSubscriptionHwid(s.id, it) })
-                                IconButton(onClick = { pending = s }) {
-                                    Icon(Icons.Rounded.Delete, contentDescription = "Удалить", tint = Rose)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            1 -> LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                item {
-                    Text("Внешний вид", color = Emerald, fontWeight = FontWeight.SemiBold)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Новогодняя шапка", Modifier.weight(1f))
-                        Switch(settings.festiveHat, { on -> vm.updateSettings { it.copy(festiveHat = on) } })
-                    }
-                }
-                item { SharingCard(vm) }
-                item { ModemCard(vm) }
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
-                        border = BorderStroke(1.dp, BorderDark)
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
-                            Text("Сеть и DNS", fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                            Spacer(Modifier.height(8.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("Умный Split-DNS (RU локально, зарубеж через VPN)", fontSize = 13.sp, color = TextPrimary, modifier = Modifier.weight(1f))
-                                Switch(
-                                    checked = settings.splitDnsEnabled,
-                                    onCheckedChange = { v -> vm.updateSettings { it.copy(splitDnsEnabled = v) } }
-                                )
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("QUIC для видео, если сервер его пропускает", fontSize = 13.sp, color = TextPrimary, modifier = Modifier.weight(1f))
-                                Switch(
-                                    checked = settings.quicEnabled,
-                                    onCheckedChange = { v -> vm.updateSettings { it.copy(quicEnabled = v) } }
-                                )
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text("Автозапуск после перезагрузки", fontSize = 13.sp, color = TextPrimary)
-                                    Text("Если VPN был включён, он включится сам.", fontSize = 11.sp, color = TextSecondary)
-                                }
-                                Switch(
-                                    checked = settings.startAfterBoot,
-                                    onCheckedChange = { v -> vm.updateSettings { it.copy(startAfterBoot = v) } }
-                                )
-                            }
-                            BackgroundRow()
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text("Прозрачный режим", fontSize = 13.sp, color = TextPrimary)
-                                    Text("Приложения не видят VPN, значка сверху нет. Нужен root.", fontSize = 11.sp, color = TextSecondary)
-                                }
-                                Switch(checked = settings.transparentMode, onCheckedChange = vm::setTransparentMode)
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                "В режиме «Авто» локальные сети идут напрямую. При выключенном Split-DNS все запросы идут через доступный VPN-сервер.",
-                                fontSize = 11.sp,
-                                color = TextSecondary
-                            )
-                        }
-                    }
-                }
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
-                        border = BorderStroke(1.dp, BorderDark)
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
-                            Text("TLS-адаптация и Root (nfqws)", fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                if (rootAvailable) "Root (su) обнаружен — можно включить внешний бинарник nfqws для TCP и UDP."
-                                else "Root запрашивается только при включении. Для обычной работы он не нужен.",
-                                fontSize = 12.sp,
-                                color = if (rootAvailable) Emerald else TextSecondary
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("Режим ядра nfqws", color = TextPrimary)
-                                Switch(
-                                    checked = settings.rootNfqwsEnabled,
-                                    enabled = true,
-                                    onCheckedChange = { en -> vm.updateSettings { it.copy(rootNfqwsEnabled = en) } }
-                                )
-                            }
-                            if (rootAvailable) {
-                                OutlinedTextField(
-                                    value = settings.nfqwsBinaryPath,
-                                    onValueChange = { p -> vm.updateSettings { it.copy(nfqwsBinaryPath = p) } },
-                                    label = { Text("Путь к nfqws") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                OutlinedTextField(
-                                    value = settings.nfqwsExtraPortsUdp,
-                                    onValueChange = { p -> vm.updateSettings { it.copy(nfqwsExtraPortsUdp = p) } },
-                                    label = { Text("UDP-порты (игры/Discord)") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                        }
-                    }
-                }
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
-                        border = BorderStroke(1.dp, BorderDark)
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
-                            Text("О приложении", fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                "Щит AI v${BuildConfig.VERSION_NAME}",
-                                fontSize = 13.sp,
-                                color = TextPrimary
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                "Сборка ${BuildConfig.BUILD_TYPE} · MIT License · Без зашитых подписок и ключей · На основе АвтоЩита от gtx225",
-                                fontSize = 11.sp,
-                                color = TextSecondary
-                            )
-                            if (vm.updates.supported) {
-                                val update by vm.updates.state.collectAsState()
-                                Spacer(Modifier.height(8.dp))
-                                OutlinedButton({ vm.updates.check(manual = true) }, enabled = !update.checking && update.progress == null) {
-                                    Text(when {
-                                        update.checking -> "Проверяю…"
-                                        update.found != null -> "Обновить до ${update.found?.version}"
-                                        else -> "Проверить обновления"
-                                    })
-                                }
-                                val answer = update.error.ifBlank { if (update.checkedAt > 0 && update.found == null) "Установлена последняя версия" else "" }
-                                if (answer.isNotBlank()) Text(answer, fontSize = 12.sp, color = TextSecondary)
-                            }
-                            Spacer(Modifier.height(8.dp))
-                            val repoUrl = "https://github.com/qOrionx/Shield-AI"
-                            Text(
-                                text = "GitHub: github.com/qOrionx/Shield-AI",
-                                fontSize = 13.sp,
-                                color = Indigo,
-                                textDecoration = TextDecoration.Underline,
-                                modifier = Modifier.clickable {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, repoUrl.toUri()))
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-
-            2 -> Column(modifier = Modifier.fillMaxSize()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    FilterChip(selected = errorsOnly, onClick = { errorsOnly = !errorsOnly }, label = { Text("Ошибки и сбои") })
-                    OutlinedButton(onClick = { vm.clearLogs() }) {
-                        Text("Очистить")
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-                val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    itemsIndexed(if (errorsOnly) logs.filter { it.level == "WARN" || it.level == "ERROR" } else logs, key = { idx, it -> "${idx}-${it.ts}" }) { _, entry ->
-                        val color = when (entry.level) {
-                            "ERROR" -> Rose
-                            "WARN" -> Amber
-                            "SWITCH" -> Indigo
-                            "WL" -> Amber
-                            "DPI" -> Emerald
-                            else -> TextSecondary
-                        }
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = SurfaceDark),
-                            border = BorderStroke(1.dp, BorderDark),
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Row(modifier = Modifier.padding(8.dp)) {
-                                Text(
-                                    "${fmt.format(Date(entry.ts))} [${entry.level}] ",
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    color = color
-                                )
-                                Text(
-                                    entry.message,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    color = TextPrimary
-                                )
-                            }
-                        }
-                    }
-                }
+fun SettingsLogScreen(vm: MainViewModel, page: String, open: (String) -> Unit) {
+    val back = { open(if (page == SPEEDUP) EXPERT else MAIN) }
+    BackHandler(page != MAIN) { back() }
+    val subs by vm.subscriptions.collectAsStateWithLifecycle()
+    if (page == LOG) return LogPage(vm, back)
+    if (page == SPEEDUP) return SpeedupPage(vm, back)
+    key(page) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).imePadding().padding(horizontal = 16.dp).padding(top = 8.dp, bottom = 16.dp)) {
+            when {
+                page == ADD -> AddPage(vm, subs, back)
+                page == SHARE -> { ScreenTitle("Раздача интернета", back); SharingCard(vm) }
+                page == MODEM -> { ScreenTitle("Мобильная связь", back); ModemCard(vm) }
+                page == EXPERT -> ExpertPage(vm, back) { open(SPEEDUP) }
+                page.startsWith(SUBSCRIPTION) -> subs.find { SUBSCRIPTION + it.id == page }?.let { SubscriptionPage(vm, it, back) }
+                    ?: LaunchedEffect(Unit) { back() }
+                else -> MainPage(vm, subs, open)
             }
         }
     }
 }
 
-/** Shown only while the system may stop the application. */
+/** Opened from other screens. */
+const val ADD_SUBSCRIPTION = ADD
+
+@Composable
+private fun MainPage(vm: MainViewModel, subs: List<SubscriptionConfig>, open: (String) -> Unit) {
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val refreshing by vm.refreshing.collectAsStateWithLifecycle()
+    val modem by vm.modem.collectAsStateWithLifecycle()
+    val root by vm.rootAvailable.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    LaunchedEffect(root) { vm.refreshModem() }
+
+    ScreenTitle("Настройки")
+    GroupTitle("Подписки")
+    Group {
+        subs.forEachIndexed { index, s ->
+            Item(subscriptionName(s.name), icon = Icons.Rounded.Dns, line = index > 0, arrow = true, onClick = { open(SUBSCRIPTION + s.id) },
+                note = if (s.id in refreshing) "Обновляется…" else s.lastError.ifBlank { serversAndTerm(s) },
+                noteColor = if (s.lastError.isNotBlank() && s.id !in refreshing) Rose else TextSecondary)
+        }
+        if (subs.any { it.url.isNotBlank() }) Item(if (refreshing.isEmpty()) "Обновить подписки" else "Обновляются…", icon = Icons.Rounded.Refresh,
+            titleColor = Emerald, enabled = refreshing.isEmpty(), onClick = { vm.refreshAllSubscriptions() })
+        Item("Добавить подписку", icon = Icons.Rounded.Add, titleColor = Emerald, line = subs.isNotEmpty(), onClick = { open(ADD) })
+    }
+
+    GroupTitle("Работа без вашего участия")
+    Group {
+        SwitchItem("Автозапуск", settings.startAfterBoot, { v -> vm.updateSettings { it.copy(startAfterBoot = v) } },
+            Icons.Rounded.PowerSettingsNew, "После перезагрузки телефона", line = false)
+        BackgroundRow()
+    }
+
+    GroupTitle("Внешний вид")
+    Group {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Text("Тема", Modifier.padding(bottom = 10.dp), fontSize = 16.sp, lineHeight = 22.sp, color = TextPrimary)
+            Segments(listOf(ThemeChoice.DARK to "Чёрная", ThemeChoice.LIGHT to "Светлая", ThemeChoice.SYSTEM to "Как в системе"),
+                settings.theme, listOf(1f, 1f, 1.35f)) { v -> vm.updateSettings { it.copy(theme = v) } }
+        }
+        SwitchItem("Новогодняя шапка", settings.festiveHat, { v -> vm.updateSettings { it.copy(festiveHat = v) } }, Icons.Rounded.AcUnit)
+    }
+
+    GroupTitle("Сеть")
+    Group {
+        Item("Раздача интернета", icon = Icons.Rounded.WifiTethering, line = false, arrow = true, onClick = { open(SHARE) })
+        if (modem.available) Item("Мобильная связь", icon = Icons.Rounded.SignalCellularAlt, arrow = true, onClick = { open(MODEM) })
+        Item("Для опытных", icon = Icons.Rounded.Tune, arrow = true, onClick = { open(EXPERT) })
+    }
+
+    GroupTitle("Приложение")
+    Group {
+        if (vm.updates.supported) {
+            val update by vm.updates.state.collectAsStateWithLifecycle()
+            Item(if (update.found == null) "Проверить обновления" else "Обновить до ${update.found?.version}", icon = Icons.Rounded.SystemUpdate, line = false,
+                enabled = !update.checking && update.progress == null, onClick = { vm.updates.check(manual = true) },
+                note = if (update.checking) "Проверяю…" else update.error.ifBlank { if (update.checkedAt > 0 && update.found == null) "Стоит последняя версия" else "" })
+        }
+        Item("Журнал", icon = Icons.Rounded.Description, line = vm.updates.supported, arrow = true, onClick = { open(LOG) })
+        Item("Щит AI ${BuildConfig.VERSION_NAME}", icon = Icons.Rounded.Info, note = "Открытый код. Основа: АвтоЩит", arrow = true, onClick = {
+            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, "https://github.com/qOrionx/Shield-AI".toUri())) }
+        })
+    }
+}
+
+@Composable
+private fun day(epochSec: Long) = SimpleDateFormat("d MMMM yyyy", LocalConfiguration.current.locales[0]).format(Date(epochSec * 1000))
+
+@Composable
+private fun serversAndTerm(s: SubscriptionConfig) =
+    servers(s.serverCount) + if (s.expireEpochSec > 0) " · до ${SimpleDateFormat("dd.MM.yyyy", Locale.ROOT).format(Date(s.expireEpochSec * 1000))}" else ""
+
+internal fun servers(n: Int) = "$n " + when {
+    n % 100 in 11..14 -> "серверов"
+    n % 10 == 1 -> "сервер"
+    n % 10 in 2..4 -> "сервера"
+    else -> "серверов"
+}
+
+/** Shows what the system allows now: the answer is given in a window of the system. */
 @Composable
 private fun BackgroundRow() {
     val context = LocalContext.current
     var allowed by remember { mutableStateOf(BackgroundWork.allowed(context)) }
-    val ask = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        allowed = BackgroundWork.allowed(context)
+    LifecycleResumeEffect(Unit) { allowed = BackgroundWork.allowed(context); onPauseOrDispose { } }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { allowed = BackgroundWork.allowed(context) }
+    Item("Работа в фоне", icon = Icons.Rounded.BatteryChargingFull, note = if (allowed) "" else "Телефон может выключить VPN ради батареи",
+        noteColor = if (allowed) TextSecondary else Amber, value = if (allowed) "Разрешена" else "Разрешить", valueColor = Emerald,
+        onClick = if (allowed) null else ({ runCatching { ask.launch(BackgroundWork.request(context)) } }))
+}
+
+@Composable
+private fun AddPage(vm: MainViewModel, subs: List<SubscriptionConfig>, back: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var fromText by rememberSaveable { mutableStateOf(false) }
+    var name by rememberSaveable { mutableStateOf("") }
+    // Not kept by the system: it is a key.
+    var input by remember { mutableStateOf("") }
+    var sendHwid by rememberSaveable { mutableStateOf(true) }
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+
+    ScreenTitle("Новая подписка", back)
+    GroupTitle("Самый простой способ")
+    MainButton("Вставить скопированное") {
+        val clip = context.getSystemService(ClipboardManager::class.java).primaryClip
+        vm.offer(clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty())
     }
-    if (allowed) return
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text("Работа в фоне", fontSize = 13.sp, color = TextPrimary)
-            Text("Без неё телефон может выключить VPN ради батареи.", fontSize = 11.sp, color = Amber)
+    Hint("Скопируйте сообщение со ссылкой или сервером, остальное Щит определит сам.")
+
+    GroupTitle("Вручную")
+    Group {
+        Column(Modifier.padding(16.dp), Arrangement.spacedBy(12.dp)) {
+            Segments(listOf(false to "По ссылке", true to "Из текста"), fromText) { if (!saving) { fromText = it; error = "" } }
+            OutlinedTextField(input, { input = it; error = "" }, Modifier.fillMaxWidth(), enabled = !saving, isError = error.isNotBlank(),
+                label = { Text(if (fromText) "JSON, Base64 или vless://" else "Ссылка на подписку") }, singleLine = !fromText,
+                visualTransformation = if (fromText) VisualTransformation.None else PasswordVisualTransformation(),
+                minLines = if (fromText) 3 else 1, maxLines = if (fromText) 6 else 1, shape = RoundedCornerShape(14.dp))
+            OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), enabled = !saving, singleLine = true,
+                label = { Text("Название, если хочется") }, shape = RoundedCornerShape(14.dp))
+            if (error.isNotBlank()) Text(error, color = Rose, fontSize = 14.sp, lineHeight = 20.sp)
         }
-        OutlinedButton({ runCatching { ask.launch(BackgroundWork.request(context)) } }) { Text("Разрешить", fontSize = 13.sp) }
+        if (!fromText) SwitchItem("Отправлять номер устройства", sendHwid, { sendHwid = it }, note = "HWID: некоторые подписки без него не работают", enabled = !saving)
+    }
+    Spacer(Modifier.height(16.dp))
+    MainButton(if (saving) "Сохраняю…" else "Добавить", enabled = !saving && input.isNotBlank()) {
+        saving = true
+        scope.launch {
+            try {
+                val ok = vm.saveSubscription(name.trim(), input, fromText, sendHwid)
+                error = when {
+                    ok -> ""
+                    fromText -> "Серверы не найдены. Проверьте, весь ли текст скопирован."
+                    subs.any { it.url == input.trim() } -> "Эта подписка уже добавлена."
+                    else -> "Это не похоже на ссылку. Для vless:// выберите «Из текста»."
+                }
+                if (ok) back()
+            } catch (_: java.io.IOException) {
+                error = "Не удалось сохранить. Проверьте место на телефоне."
+            } finally {
+                saving = false
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubscriptionPage(vm: MainViewModel, s: SubscriptionConfig, back: () -> Unit) {
+    val refreshing by vm.refreshing.collectAsStateWithLifecycle()
+    var removing by remember { mutableStateOf(false) }
+    if (removing) AlertDialog(
+        onDismissRequest = { removing = false },
+        title = { Text("Удалить «${subscriptionName(s.name)}»?") },
+        text = { Text("Её серверы исчезнут из списка. Остальные подписки останутся.") },
+        confirmButton = { TextButton({ vm.removeSubscription(s.id); removing = false; back() }) { Text("Удалить", color = Rose) } },
+        dismissButton = { TextButton({ removing = false }) { Text("Отмена") } }
+    )
+    ScreenTitle(subscriptionName(s.name), back)
+    if (s.lastError.isNotBlank()) Hint(s.lastError, Rose)
+    Spacer(Modifier.height(12.dp))
+    Group {
+        Item("Серверы", line = false, value = s.serverCount.toString())
+        if (s.expireEpochSec > 0) Item("Действует до", value = day(s.expireEpochSec))
+        if (s.totalBytes > 0) Item("Осталось", value = volume((s.totalBytes - s.downloadBytes - s.uploadBytes).coerceAtLeast(0)))
+        if (s.downloadBytes > 0) Item("Скачано", value = volume(s.downloadBytes))
+        if (s.url.isNotBlank()) SwitchItem("Отправлять номер устройства", s.sendHwid, { vm.toggleSubscriptionHwid(s.id, it) },
+            note = "HWID: некоторые подписки без него не работают", enabled = s.id !in refreshing)
+    }
+    Spacer(Modifier.height(16.dp))
+    if (s.url.isNotBlank()) MainButton(if (refreshing.isEmpty()) "Обновить" else "Обновляется…", enabled = refreshing.isEmpty()) { vm.refreshAllSubscriptions() }
+    SecondButton("Удалить подписку", color = Rose) { removing = true }
+}
+
+@Composable
+private fun ExpertPage(vm: MainViewModel, back: () -> Unit, openSpeedup: () -> Unit) {
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val root by vm.rootAvailable.collectAsStateWithLifecycle()
+    val running by vm.vpnRunning.collectAsStateWithLifecycle()
+    val scanning by vm.scanning.collectAsStateWithLifecycle()
+    val progress by vm.scanProgress.collectAsStateWithLifecycle()
+    val status by vm.wlCheckStatus.collectAsStateWithLifecycle()
+
+    ScreenTitle("Для опытных", back)
+    Hint("Всё уже настроено. Меняйте, только если знаете зачем.")
+    GroupTitle("Проверка")
+    Group {
+        Item(if (scanning) "Проверяю приложения…" else "Проверить все приложения", icon = Icons.Rounded.NetworkCheck, line = false,
+            enabled = running && !scanning, note = if (!running) "Сначала включите VPN" else if (scanning) progress else "", onClick = { vm.scanAllApps() })
+        Item("Определить режим сети", icon = Icons.Rounded.Refresh, enabled = running, note = status, onClick = { vm.checkWhitelistNow() })
+    }
+    GroupTitle("Сеть")
+    Group {
+        SwitchItem("Раздельный DNS", settings.splitDnsEnabled, { v -> vm.updateSettings { it.copy(splitDnsEnabled = v) } }, line = false,
+            note = "Российские адреса ищет местный DNS, остальные идут через VPN")
+        SwitchItem("QUIC для видео", settings.quicEnabled, { v -> vm.updateSettings { it.copy(quicEnabled = v) } },
+            note = "Если сервер его пропускает")
+        Item("Ускорение сайтов без сервера", note = "Способы, которые Щит подобрал", arrow = true, onClick = openSpeedup)
+    }
+    GroupTitle("С правами root")
+    Group {
+        SwitchItem("Прозрачный режим", settings.transparentMode, { vm.setTransparentMode(it) }, line = false,
+            note = "Приложения не видят VPN, значка сверху нет")
+        SwitchItem("Внешний nfqws", settings.rootNfqwsEnabled, { v -> vm.updateSettings { it.copy(rootNfqwsEnabled = v) } },
+            note = if (root) "Root найден" else "Права запрашиваются только при включении")
+        if (root && settings.rootNfqwsEnabled) Column(Modifier.padding(16.dp), Arrangement.spacedBy(12.dp)) {
+            OutlinedTextField(settings.nfqwsBinaryPath, { v -> vm.updateSettings { it.copy(nfqwsBinaryPath = v) } }, Modifier.fillMaxWidth(),
+                label = { Text("Путь к nfqws") }, singleLine = true, shape = RoundedCornerShape(14.dp))
+            OutlinedTextField(settings.nfqwsExtraPortsUdp, { v -> vm.updateSettings { it.copy(nfqwsExtraPortsUdp = v) } }, Modifier.fillMaxWidth(),
+                label = { Text("UDP-порты для игр и Discord") }, singleLine = true, shape = RoundedCornerShape(14.dp))
+        }
+    }
+}
+
+@Composable
+private fun SpeedupPage(vm: MainViewModel, back: () -> Unit) {
+    val found by vm.dpiList.collectAsStateWithLifecycle()
+    var domain by rememberSaveable { mutableStateOf("www.youtube.com") }
+    LazyColumn(Modifier.fillMaxSize().imePadding().padding(horizontal = 16.dp), contentPadding = PaddingValues(top = 8.dp, bottom = 16.dp)) {
+        item {
+            ScreenTitle("Ускорение сайтов", back)
+            Hint("Щит подбирает способ сам, когда сайт тормозят. Здесь можно подобрать заранее.")
+            Spacer(Modifier.height(16.dp))
+            Group {
+                Column(Modifier.padding(16.dp), Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(domain, { domain = it }, Modifier.fillMaxWidth(), label = { Text("Адрес сайта") }, singleLine = true, shape = RoundedCornerShape(14.dp))
+                    MainButton("Подобрать", enabled = domain.isNotBlank()) { vm.autoTuneDomain(domain.trim()) }
+                }
+            }
+            if (found.isNotEmpty()) GroupTitle("Уже подобрано")
+        }
+        itemsIndexed(found, key = { _, it -> "${it.networkId}|${it.domain}" }) { index, rec ->
+            Item(rec.domain, Modifier.partOfGroup(index, found.size), line = index > 0, note = "${rec.latencyMs} мс", value = rec.strategy, valueColor = Amber)
+        }
+    }
+}
+
+@Composable
+private fun LogPage(vm: MainViewModel, back: () -> Unit) {
+    val logs by vm.logs.collectAsStateWithLifecycle()
+    var failures by rememberSaveable { mutableStateOf(false) }
+    val time = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+    val shown = remember(logs, failures) { if (failures) logs.filter { it.level == "WARN" || it.level == "ERROR" } else logs }
+    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), contentPadding = PaddingValues(top = 8.dp, bottom = 16.dp)) {
+        item {
+            ScreenTitle("Журнал", back)
+            Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                Chip("Всё", !failures) { failures = false }
+                Chip("Сбои", failures) { failures = true }
+                Spacer(Modifier.weight(1f))
+                TextButton({ vm.clearLogs() }) { Text("Очистить") }
+            }
+            if (shown.isEmpty()) Hint(if (failures) "Сбоев не было." else "Записей пока нет.")
+        }
+        itemsIndexed(shown, key = { index, it -> "$index-${it.ts}" }) { index, entry ->
+            Column(Modifier.fillMaxWidth().partOfGroup(index, shown.size).then(if (index > 0) Modifier.lineAbove(16.dp) else Modifier)
+                .padding(horizontal = 16.dp, vertical = 10.dp)) {
+                Text(time.format(Date(entry.ts)), fontSize = 13.sp, lineHeight = 18.sp, color = when (entry.level) {
+                    "ERROR" -> Rose
+                    "WARN", "WL" -> Amber
+                    "SWITCH" -> Indigo
+                    else -> TextSecondary
+                })
+                Text(entry.message, fontSize = 14.sp, lineHeight = 20.sp, color = TextPrimary)
+            }
+        }
     }
 }

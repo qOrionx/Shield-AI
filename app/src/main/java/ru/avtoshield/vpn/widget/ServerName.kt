@@ -8,6 +8,14 @@ data class ServerName(val short: String, val place: String) {
         private const val FLAG_A = 0x1F1E6
         private const val FLAG_Z = 0x1F1FF
 
+        /** "Швеция" for people who do not care which of its servers it is; without a flag - the name itself. */
+        fun land(label: String): String {
+            val points = label.codePoints().toArray()
+            val at = (0 until points.size - 1).firstOrNull { points[it] in FLAG_A..FLAG_Z && points[it + 1] in FLAG_A..FLAG_Z } ?: return of(label).short
+            val country = "${'A' + (points[at] - FLAG_A)}${'A' + (points[at + 1] - FLAG_A)}"
+            return Locale("", country).getDisplayCountry(Locale("ru")).takeIf { it != country } ?: of(label).short
+        }
+
         fun of(label: String): ServerName {
             var country = ""
             val icons = StringBuilder()

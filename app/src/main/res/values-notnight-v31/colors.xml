@@ -1,0 +1,4 @@
+<resources>
+    <!-- Older systems cannot be told the theme chosen in the application: there it opens dark. -->
+    <color name="ground">#F1F5F7</color>
+</resources>

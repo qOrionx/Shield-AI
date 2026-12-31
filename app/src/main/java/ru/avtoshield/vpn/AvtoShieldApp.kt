@@ -37,6 +37,12 @@ class AvtoShieldApp : Application() {
             backend = goCore,
             deviceIdProvider = { deviceId }
         )
+        brain.canCheckAll = {
+            val power = getSystemService(android.os.PowerManager::class.java)
+            val battery = getSystemService(android.os.BatteryManager::class.java)
+            !getSystemService(android.net.ConnectivityManager::class.java).isActiveNetworkMetered && !power.isPowerSaveMode &&
+                (battery.isCharging || battery.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) > 40)
+        }
         ru.avtoshield.vpn.widget.WidgetUpdater.watch(this, kotlinx.coroutines.CoroutineScope(
             kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default))
     }

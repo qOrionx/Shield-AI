@@ -154,6 +154,8 @@ class ServerHunterTest {
     fun `servers that worked last time are checked first`() {
         val all = (1..50).map { srv("s$it", "LTE $it", "10.0.0.$it") }
         assertEquals("s42", ServerHealth.checkOrder(all, true, first = listOf("s42")) { false }.first().key)
+        // Those that answered in the last full check go right after the ones used last.
+        assertEquals(listOf("s42", "s37"), ServerHealth.checkOrder(all, true, first = listOf("s42"), proven = setOf("s37")) { false }.take(2).map { it.key })
     }
 
     @Test

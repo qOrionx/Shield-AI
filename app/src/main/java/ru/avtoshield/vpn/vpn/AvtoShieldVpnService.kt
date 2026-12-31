@@ -89,6 +89,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         private const val ACTION_PAUSE = "ru.avtoshield.vpn.PAUSE"
         private const val PAUSE_LIMIT_MS = 60_000L
         const val ACTION_NOT_LOADING = "ru.avtoshield.vpn.NOT_LOADING"
+        private const val SPEED_MS = 3_000L
         const val CHANNEL_ID = "avtoshield_vpn_channel"
         private const val NOTIF_ID = 1001
         private const val RESTART_LIMIT_MS = 45_000L
@@ -101,6 +102,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var destroyed = false
     @Volatile private var shownText = ""
+    @Volatile private var speedText = "↓ 0 Мбит/с   ↑ 0 Мбит/с"
     private val refreshQueued = java.util.concurrent.atomic.AtomicBoolean(false)
     private var tunInterface: ParcelFileDescriptor? = null
     @Volatile private var rootTunnel: RootTunnel? = null
@@ -122,6 +124,14 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         }
     }
 
+    /** A new app gets its route at once, not when somebody opens Shield. */
+    private val packages = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context, intent: Intent) {
+            if (intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
+            scope.launch(Dispatchers.IO) { app.refreshInstalledApps() }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         alive = true
@@ -129,6 +139,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         Guard.lastCrash(this)?.let { app.brain.log("ERROR", "Приложение падало, VPN включён снова: ${it.lineSequence().take(3).joinToString(" ")}") }
         app.brain.setAwake(getSystemService(android.os.PowerManager::class.java).isInteractive)
         registerReceiver(screen, android.content.IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) })
+        registerReceiver(packages, android.content.IntentFilter(Intent.ACTION_PACKAGE_ADDED).apply { addDataScheme("package") })
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -160,7 +171,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
                 prefs(this).edit().putBoolean("on", true).apply()
                 Guard.disarm(this)
                 Guard.arm(this)
-                val notif = buildNotification("Подключение…")
+                val notif = buildNotification("Подключение…", "Ничего нажимать не нужно")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
                 } else startForeground(NOTIF_ID, notif)
@@ -395,6 +406,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         destroyed = true
         alive = false
         runCatching { unregisterReceiver(screen) }
+        runCatching { unregisterReceiver(packages) }
         scope.launch(serial) {
             if (tunInterface != null) shutdown()
             scope.cancel()
@@ -510,6 +522,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
                 }
             }
             launch { watchTunnel() }
+            launch { showSpeed() }
             var lastModeCheck = 0L
             var stable = 0
             var last = app.brain.networkId.value
@@ -633,16 +646,42 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
 
     private fun updateNotification() {
         if (!app.brain.vpnRunning.value) return
-        val mode = app.brain.networkMode.value
-        val modeText = if (mode == NetworkMode.WHITELIST) "Белые списки" else "Обычный режим"
-        val netLabel = app.brain.networkLabel.value
-        val text = "${app.brain.connection.state.value.title(app.brain.hasServers)} · $netLabel · $modeText"
-        if (text == shownText) return // the system reports signal changes all the time
-        shownText = text
-        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
+        val state = app.brain.connection.state.value
+        val online = state == VpnState.ONLINE
+        val server = app.brain.activeServer.value?.takeIf { online }?.let { ru.avtoshield.vpn.widget.ServerName.land(it.label) }
+        val title = listOfNotNull(state.title(app.brain.hasServers), server).joinToString(" · ")
+        val text = when {
+            state == VpnState.RECOVERING || state == VpnState.STARTING -> "Ничего нажимать не нужно"
+            online && !app.brain.hasServers -> "Для заблокированных сайтов добавьте подписку"
+            app.brain.networkMode.value == NetworkMode.WHITELIST -> "Белые списки · $speedText"
+            else -> speedText
+        }
+        if (title + text == shownText) return // the system reports signal changes all the time
+        shownText = title + text
+        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(title, text))
     }
 
-    private fun buildNotification(text: String): Notification {
+    /** Only while somebody may look at it. */
+    private suspend fun showSpeed() {
+        val power = getSystemService(android.os.PowerManager::class.java)
+        var before: Pair<Long, Long>? = null
+        var at = 0L
+        while (true) {
+            delay(SPEED_MS)
+            if (!power.isInteractive) { before = null; continue }
+            val now = android.os.SystemClock.elapsedRealtime()
+            val bytes = app.goCore.traffic()
+            before?.let { old ->
+                fun rate(from: Long, to: Long) = ru.avtoshield.vpn.ui.speed((to - from).coerceAtLeast(0) * 1000 / (now - at).coerceAtLeast(1))
+                speedText = "↓ ${rate(old.first, bytes.first)}   ↑ ${rate(old.second, bytes.second)}"
+                updateNotification()
+            }
+            before = bytes
+            at = now
+        }
+    }
+
+    private fun buildNotification(title: String, text: String): Notification {
         val openIntent = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java),
@@ -660,7 +699,10 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_shield_tile)
-            .setContentTitle(getString(R.string.app_name))
+            .setContentTitle(title)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setColor(0xFF12B38E.toInt())
             .setContentText(text)
             .setContentIntent(openIntent)
             .setOngoing(true)

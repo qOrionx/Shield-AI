@@ -160,6 +160,9 @@ class BrainController(
     /** Name of the operator of the SIM used for data, "" on Wi-Fi: providers put it into server names. */
     @Volatile private var operatorName = ""
     private val lastGood = java.util.concurrent.ConcurrentHashMap(loaded.lastGood)
+    private val checkedAt = java.util.concurrent.ConcurrentHashMap(loaded.checkedAt)
+    /** Hundreds of small requests are allowed now: not paid for by the megabyte, and the battery is not low. */
+    @Volatile var canCheckAll: () -> Boolean = { false }
     /** Subscription id -> when and how many times in a row it was refreshed because its servers went silent. */
     private val earlyRefresh = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Int>>()
     /** Current server: kept while it works, so that connections do not jump between servers of similar speed. */
@@ -560,7 +563,7 @@ class BrainController(
             val last = lastRoutineWlLogMs.get()
             if (immediate || now - last >= 30 * 60_000L) {
                 lastRoutineWlLogMs.set(now)
-                log("WL", "Проверка БС: ${res.reason}")
+                log("WL", "Проверка белых списков: ${res.reason}")
             }
         }
         val prefix = if (res.mode == NetworkMode.WHITELIST) "⚠ " else "✓ "
@@ -598,6 +601,7 @@ class BrainController(
     private fun probeServer(key: String, timeoutMs: Int, via: ServerEntry?): Timing? = probeServer(key, timeoutMs, listOf(via))
 
     private fun probeServer(key: String, timeoutMs: Int, via: List<ServerEntry?>): Timing? {
+        val inUse = loadedServerCache.containsKey(key)
         // It is in use another way: check aside, so that its connections do not break.
         val aside = loadedServerCache[key]?.let { it != via.map { way -> way?.key.orEmpty() } } == true &&
             (via.size == 1 || _servers.value.none { it.key == key && it.movable })
@@ -612,7 +616,7 @@ class BrainController(
         if (aside) backend.removeServer(id)
         if (res.ok) {
             via.singleOrNull()?.let { health.touch(it.key) }
-            if (!aside && keepLoaded?.contains(key) == false && key != defaultVpnKey) unloadServer(key)
+            if (!aside && !inUse && checkingAll && key != defaultVpnKey) unloadServer(key)
             return Timing(res.latencyMs.coerceAtLeast(1), res.rttMs)
         }
         // Hundreds of candidates are tried: do not keep dead ones loaded in the core.
@@ -651,7 +655,7 @@ class BrainController(
         if (!srv.movable) return listOf(if (through) entry(srv) else null)
         val byKey = _servers.value.associateBy { it.key }
         val used = loadedServerCache[key].orEmpty().mapNotNull(byKey::get)
-        val good = lastGood.filterKeys { it != STEADY }.values.flatten().mapNotNull(byKey::get)
+        val good = lastGood.filterKeys { it != STEADY && !it.startsWith(PROVEN) }.values.flatten().mapNotNull(byKey::get)
         val (silent, working) = (used + health.live(_servers.value).filter { !health.isThrough(it.key) } + good).partition { health.isDead(it.key) }
         // One that went silent stays the last: it may come back before anybody checks it. The core returns to the first
         // one as soon as it can, and a way over TCP is faster than one tunnel over UDP inside another.
@@ -679,6 +683,7 @@ class BrainController(
             val found = hunter.hunt(
                 _servers.value, whitelist = mode == NetworkMode.WHITELIST,
                 operator = operatorName, expired = refreshExpired(), first = lastGood[goodId()].orEmpty() + scoreMatrix.chosen,
+                proven = lastGood[PROVEN + goodId()].orEmpty().toSet(),
                 stillValid = { vpnRunning.value && netId == _networkId.value && mode == _networkMode.value },
                 onFirst = { useLiveServers() }
             )
@@ -846,7 +851,7 @@ class BrainController(
      * Who answers first is not always who downloads fastest, and video needs the second. A few of the best are measured,
      * once in several hours for a network, and only while the user downloads nothing.
      */
-    private suspend fun measureSpeeds() {
+    private suspend fun measureSpeeds(known: Int = 3, atMost: Int = 5) {
         val now = System.currentTimeMillis()
         if (!vpnRunning.value || scoreMatrix.chosen.isNotBlank() || now < speedAfterMs || hunting.get() || !measuring.compareAndSet(false, true)) return
         speedAfterMs = now + 5 * 60_000L
@@ -855,9 +860,9 @@ class BrainController(
             val quick = health.live(_servers.value).filter { !ServerHealth.isDomesticExit(it) && !health.isThrough(it.key) }
                 .sortedBy { health.latency(it.key) ?: Long.MAX_VALUE }
             val steady = quick.filter { it.key == scoreMatrix.steady }
-            val list = (steady + quick.filter { it.key == defaultVpnKey } + quick).distinctBy { it.address }.take(5).filter { health.speed(it.key) == null }
-            // Three known are enough to choose from until they get old, but the exit in use must be among them.
-            if (list.isEmpty() || quick.count { health.speed(it.key) != null } >= 3 && steady.none { it in list }) return
+            val list = (steady + quick.filter { it.key == defaultVpnKey } + quick).distinctBy { it.address }.take(atMost).filter { health.speed(it.key) == null }
+            // A few [known] are enough to choose from until they get old, but the exit in use must be among them.
+            if (list.isEmpty() || quick.count { health.speed(it.key) != null } >= known && steady.none { it in list }) return
             val words = ArrayList<String>()
             for (s in list) {
                 val wasLoaded = loadedServerCache.containsKey(s.key)
@@ -915,6 +920,11 @@ class BrainController(
 
     private fun throughEntry(s: ServerEntry): Timing? = entry(s)?.let { probeServer(s.key, 6000, it) }
 
+    /** By turns through a few servers of different addresses, except the first one, which has been tried. */
+    private fun throughOthers(s: ServerEntry): Timing? =
+        health.live(_servers.value).asSequence().filter { !it.udp && !health.isThrough(it.key) && it.address != s.address && it.key != entryKey }
+            .distinctBy { it.address }.take(ENTRIES - 1).firstNotNullOfOrNull { probeServer(s.key, 5000, it) }
+
     /** [through] - the rest are being tried through a server that works. */
     data class Check(val done: Int, val total: Int, val through: Boolean)
 
@@ -922,38 +932,70 @@ class BrainController(
     private val _checked = MutableStateFlow<Check?>(null)
     val checked: StateFlow<Check?> = _checked.asStateFlow()
     @Volatile private var checkJob: Job? = null
-    /** While the full check runs, only these stay in the core: hundreds of others would keep their connections open. */
-    @Volatile private var keepLoaded: Set<String>? = null
+    /** While the full check runs, a server loaded only for it leaves the core at once: hundreds would keep their connections open. */
+    @Volatile private var checkingAll = false
+    @Volatile private var checkIsQuiet = false
 
     /** Checks all servers in this network, or stops the check that is running. */
     @Synchronized
     fun checkAllServers() {
-        checkJob?.takeIf { it.isActive }?.let { it.cancel(); return }
-        if (!vpnRunning.value) return
+        val running = checkJob?.takeIf { it.isActive }
+        running?.cancel()
+        if (running != null && !checkIsQuiet || !vpnRunning.value) return
+        startCheck(quiet = false, after = running)
+    }
+
+    /**
+     * The same without being asked, twice a day in every network: the more servers are known to work, the better the
+     * choice and the more spares. Slowly, so that nobody notices.
+     */
+    @Synchronized
+    private fun checkAllQuietly() {
+        if (checkJob?.isActive == true || hunting.get() || System.currentTimeMillis() - (checkedAt[goodId()] ?: 0L) < CHECK_EVERY_MS) return
+        if (vpnRunning.value && canCheckAll()) startCheck(quiet = true, after = null)
+    }
+
+    private fun startCheck(quiet: Boolean, after: Job?) {
+        checkIsQuiet = quiet
         checkJob = scope.launch {
+            after?.join()
             val netId = _networkId.value
             val mode = _networkMode.value
             // Likely ones first: a check that is stopped halfway has already been useful.
             val all = ServerHealth.checkOrder(_servers.value, mode == NetworkMode.WHITELIST, operatorName) { false }
             val valid = { vpnRunning.value && netId == _networkId.value && mode == _networkMode.value && isActive }
-            _checked.value = Check(0, all.size, false)
+            if (!quiet) _checked.value = Check(0, all.size, false)
             val count = { n: Int -> _checked.update { it?.copy(done = it.done + n) } }
-            keepLoaded = loadedServerCache.keys.toSet()
+            checkingAll = true
+            var complete = false
             try {
-                hunter.checkAll(all, valid, count)
+                hunter.checkAll(all, valid, if (quiet) QUIET_AT_ONCE else ServerHunter.ALL_BATCH, count)
                 // This network does not let to the rest: try them through one that works.
                 val rest = all.filter { !health.isLive(it.key) }
                 if (rest.size < all.size && valid()) {
-                    _checked.value = Check(0, rest.size, true)
-                    hunter.through(rest, stillValid = valid, onDone = count) { throughEntry(it) }
+                    val atOnce = if (quiet) QUIET_AT_ONCE else ServerHunter.THROUGH_BATCH
+                    if (!quiet) _checked.value = Check(0, rest.size, true)
+                    hunter.through(rest, stillValid = valid, atOnce = atOnce, onDone = count) { throughEntry(it) }
+                    val silent = rest.filter { !health.isLive(it.key) }
+                    if (!quiet && valid()) _checked.value = Check(0, silent.size, true)
+                    if (valid()) hunter.through(silent, stillValid = valid, atOnce = atOnce, onDone = count) { throughOthers(it) }
                 }
+                complete = valid()
             } finally {
-                keepLoaded = null
+                checkingAll = false
                 if (vpnRunning.value && netId == _networkId.value) {
                     val works = health.live(all)
                     log("INFO", "Проверка ${all.size} серверов: работают ${works.size}, из них через другой сервер ${works.count { health.isThrough(it.key) }}" +
                         works.groupingBy { SubscriptionParser.kindName(it) }.eachCount().entries.sortedByDescending { it.value }
                             .joinToString("") { "; ${it.key}: ${it.value}" })
+                    if (complete && works.isNotEmpty()) {
+                        checkedAt[goodId()] = System.currentTimeMillis()
+                        // Every address before the second server of any of them.
+                        lastGood[PROVEN + goodId()] = (works.distinctBy { it.address } + works).distinct().take(PROVEN_KEPT).map { it.key }
+                        persistSoon()
+                        speedAfterMs = 0L
+                        scope.launch { measureSpeeds(known = 6, atMost = 8) }
+                    }
                     useLiveServers()
                 }
                 _checked.value = null
@@ -1139,7 +1181,7 @@ class BrainController(
                 refreshStandby(key)
                 reviveChosen()
                 findSteady()
-                scope.launch { measureSpeeds() }
+                scope.launch { measureSpeeds(); checkAllQuietly() }
                 return
             }
             lastDefaultProbeMs = now
@@ -1827,7 +1869,8 @@ class BrainController(
                 scores = scoreMatrix.snapshot(),
                 dpiStrategies = dpiStrategies.snapshot(),
                 settings = _settings.value,
-                lastGood = lastGood.toMap()
+                lastGood = lastGood.toMap(),
+                checkedAt = checkedAt.toMap()
             )
             )
         } catch (_: java.io.IOException) {
@@ -1843,6 +1886,12 @@ class BrainController(
         /** Entries kept for a server that can change them. */
         private const val WAYS = 3
         private const val STEADY = "steady"
+        private const val PROVEN = "all:"
+        private const val PROVEN_KEPT = 300
+        private const val CHECK_EVERY_MS = 12 * 3600_000L
+        private const val QUIET_AT_ONCE = 12
+        /** A server that one entry does not lead to may open through another. */
+        private const val ENTRIES = 3
         /** How much slower a server may be for the sake of QUIC. */
         private const val QUIC_WORTH_MS = 200L
         private val REVIVE_AFTER_MS = longArrayOf(3_000L, 6_000L, 15_000L)

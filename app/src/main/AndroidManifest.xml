@@ -23,7 +23,7 @@
         android:usesCleartextTraffic="true"
         android:name=".AvtoShieldApp"
         android:allowBackup="false"
-        android:icon="@drawable/ic_avtoshield"
+        android:icon="@mipmap/ic_app"
         android:label="${appLabel}"
         android:supportsRtl="true"
         android:theme="@style/Theme.AvtoShield">
