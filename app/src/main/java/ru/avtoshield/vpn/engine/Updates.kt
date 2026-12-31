@@ -1,5 +1,6 @@
 package ru.avtoshield.vpn.engine
 
+import ru.avtoshield.vpn.vpn.AvtoShieldVpnService
 import android.app.DownloadManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -192,8 +193,10 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
                 verify(file, release)
                 hand(file)
             } catch (e: UpdateError) {
+                AvtoShieldVpnService.resume(context)
                 _state.update { it.copy(progress = null, installing = false, error = e.message.orEmpty()) }
             } catch (_: Exception) {
+                AvtoShieldVpnService.resume(context)
                 _state.update { it.copy(progress = null, installing = false, error = "Не удалось обновить. Попробуйте ещё раз.") }
             } finally {
                 clean()
@@ -267,7 +270,7 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
     }
 
     /** The rest is up to the system: it asks the user and replaces the application. */
-    private fun hand(file: File) {
+    private suspend fun hand(file: File) {
         val installer = context.packageManager.packageInstaller
         installer.mySessions.forEach { runCatching { installer.abandonSession(it.sessionId) } }
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
@@ -284,6 +287,7 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
                 session.fsync(out)
             }
             val mutable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+            AvtoShieldVpnService.pauseForUpdate(context)
             session.commit(
                 PendingIntent.getBroadcast(
                     context, id, Intent(context, InstallResult::class.java), PendingIntent.FLAG_UPDATE_CURRENT or mutable
@@ -294,6 +298,7 @@ class Updates(private val context: Context, private val fetch: (String) -> Strin
 
     /** [message] is null when the user has simply refused. */
     internal fun finished(message: String?) {
+        if (message != "") AvtoShieldVpnService.resume(context)
         _state.update { it.copy(progress = null, installing = false, error = message.orEmpty(), asked = message == null) }
         if (message == null) goOn()
     }

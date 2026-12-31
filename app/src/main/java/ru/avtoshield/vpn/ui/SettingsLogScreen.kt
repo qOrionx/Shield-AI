@@ -55,6 +55,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import ru.avtoshield.vpn.vpn.BackgroundWork
 import ru.avtoshield.vpn.BuildConfig
 import ru.avtoshield.vpn.ui.theme.Amber
 import ru.avtoshield.vpn.ui.theme.BorderDark
@@ -294,12 +297,16 @@ fun SettingsLogScreen(vm: MainViewModel) {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text("Автозапуск после перезагрузки", fontSize = 13.sp, color = TextPrimary)
+                                Column(Modifier.weight(1f)) {
+                                    Text("Автозапуск после перезагрузки", fontSize = 13.sp, color = TextPrimary)
+                                    Text("Если VPN был включён, он включится сам.", fontSize = 11.sp, color = TextSecondary)
+                                }
                                 Switch(
-                                    checked = settings.autoStartOnBoot,
-                                    onCheckedChange = { v -> vm.updateSettings { it.copy(autoStartOnBoot = v) } }
+                                    checked = settings.startAfterBoot,
+                                    onCheckedChange = { v -> vm.updateSettings { it.copy(startAfterBoot = v) } }
                                 )
                             }
+                            BackgroundRow()
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -462,5 +469,23 @@ fun SettingsLogScreen(vm: MainViewModel) {
                 }
             }
         }
+    }
+}
+
+/** Shown only while the system may stop the application. */
+@Composable
+private fun BackgroundRow() {
+    val context = LocalContext.current
+    var allowed by remember { mutableStateOf(BackgroundWork.allowed(context)) }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        allowed = BackgroundWork.allowed(context)
+    }
+    if (allowed) return
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Работа в фоне", fontSize = 13.sp, color = TextPrimary)
+            Text("Без неё телефон может выключить VPN ради батареи.", fontSize = 11.sp, color = Amber)
+        }
+        OutlinedButton({ runCatching { ask.launch(BackgroundWork.request(context)) } }) { Text("Разрешить", fontSize = 13.sp) }
     }
 }

@@ -222,7 +222,7 @@ object WidgetUpdater {
         val service = Intent(context, AvtoShieldVpnService::class.java)
         return when {
             on -> PendingIntent.getService(context, 11, service.setAction(AvtoShieldVpnService.ACTION_STOP), FLAGS)
-            AvtoShieldVpnService.consent(context) != null -> open(context)
+            !AvtoShieldVpnService.agreed(context) -> open(context)
             else -> PendingIntent.getForegroundService(context, 12, service.setAction(AvtoShieldVpnService.ACTION_START), FLAGS)
         }
     }

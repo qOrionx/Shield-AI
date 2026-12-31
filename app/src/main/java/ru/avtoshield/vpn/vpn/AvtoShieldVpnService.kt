@@ -21,6 +21,8 @@ import kotlinx.coroutines.Dispatchers
 import android.content.ComponentName
 import android.service.quicksettings.TileService
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -49,14 +51,43 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         /** The VPN was on when the process ended. */
         fun wasOn(context: Context): Boolean = prefs(context).getBoolean("on", false)
 
-        /** The request to show before the start, null when nothing has to be asked: the root mode is not a VPN for Android. */
+        /** Whether the VPN may be started without questions. Unlike [consent] it can be asked at any time. */
+        fun agreed(context: Context): Boolean =
+            (context.applicationContext as AvtoShieldApp).brain.settings.value.transparentMode ||
+                prefs(context).let { it.getBoolean("agreed", it.contains("on")) }
+
+        /**
+         * The request to show before the start, null when nothing has to be asked: the root mode is not a VPN for Android.
+         * Only for the start itself: the question alone already turns off the VPN of another application.
+         */
         fun consent(context: Context): Intent? =
             if ((context.applicationContext as AvtoShieldApp).brain.settings.value.transparentMode) null
             else VpnService.prepare(context)
 
+        /**
+         * Turns the tunnel off for the moment of an update: Android 16 may leave the network of a VPN broken until a
+         * reboot when its application is replaced while the tunnel is up. [BootReceiver] of the new version turns it on.
+         */
+        suspend fun pauseForUpdate(context: Context) {
+            val brain = (context.applicationContext as AvtoShieldApp).brain
+            if (!brain.vpnRunning.value || brain.settings.value.transparentMode) return
+            context.startService(Intent(context, AvtoShieldVpnService::class.java).setAction(ACTION_PAUSE))
+            kotlinx.coroutines.withTimeoutOrNull(5_000) { brain.vpnRunning.first { !it } }
+            delay(700)
+        }
+
+        /** The update was refused or has failed. */
+        fun resume(context: Context) {
+            if (!wasOn(context) || (context.applicationContext as AvtoShieldApp).brain.vpnRunning.value) return
+            runCatching { context.startForegroundService(Intent(context, AvtoShieldVpnService::class.java).setAction(ACTION_START)) }
+        }
+
+        private const val ACTION_PAUSE = "ru.avtoshield.vpn.PAUSE"
+        private const val PAUSE_LIMIT_MS = 60_000L
         const val ACTION_NOT_LOADING = "ru.avtoshield.vpn.NOT_LOADING"
         private const val CHANNEL_ID = "avtoshield_vpn_channel"
         private const val NOTIF_ID = 1001
+        private const val RESTART_LIMIT_MS = 45_000L
         private const val TUN_IPV4 = "10.111.0.1"
         private const val TUN_DNS_V4 = "10.111.0.2" // the same address is known to the core (stack.go)
         /** Connections end inside the core, so packets may be large: six times fewer of them to handle. */
@@ -71,6 +102,8 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
     @Volatile private var rootTunnel: RootTunnel? = null
     @Volatile private var otherVpnCallback: ConnectivityManager.NetworkCallback? = null
     private var monitorJob: Job? = null
+    private val watch = TunnelWatch()
+    private val restarting = java.util.concurrent.atomic.AtomicBoolean(false)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val uidPkgCache = ConcurrentHashMap<Int, String>()
 
@@ -98,6 +131,18 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
                 prefs(this).edit().putBoolean("on", false).apply()
                 scope.launch(serial) { shutdown(); stopSelf(startId) }
                 return START_NOT_STICKY
+            }
+            ACTION_PAUSE -> scope.launch(serial) {
+                if (tunInterface == null) { if (!wasOn(this@AvtoShieldVpnService)) stopSelf(startId); return@launch }
+                app.brain.log("INFO", "Пауза VPN на время обновления")
+                closeTunnel()
+                setState(VpnState.STARTING)
+                updateNotification()
+                scope.launch {
+                    // The update did not come: nobody has to notice that the VPN was off.
+                    delay(PAUSE_LIMIT_MS)
+                    if (tunInterface == null && wasOn(this@AvtoShieldVpnService)) resume(this@AvtoShieldVpnService)
+                }
             }
             ACTION_NOT_LOADING -> {
                 if (app.brain.vpnRunning.value) app.brain.reportAppNotLoading()
@@ -204,6 +249,10 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
     }
 
     private fun openAndroidVpn(): ParcelFileDescriptor {
+        // Takes the place of another VPN; the widget and the tile start the service without asking.
+        val agreed = prepare(this) == null
+        prefs(this).edit().putBoolean("agreed", agreed).apply()
+        check(agreed)
         val builder = Builder()
             .setSession(getString(R.string.app_name))
             .setMtu(TUN_MTU)
@@ -225,6 +274,13 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
     }
 
     private fun shutdown(end: VpnState = VpnState.OFF) {
+        closeTunnel()
+        app.brain.persist()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        setState(end)
+    }
+
+    private fun closeTunnel() {
         monitorJob?.cancel()
         monitorJob = null
         unregisterNetworkWatcher()
@@ -241,9 +297,90 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         runCatching { tunInterface?.close() }
         tunInterface = null
         uidPkgCache.clear()
+    }
+
+    /** Does what a person would do: turns the VPN off and on. A core that hangs even then is ended with the process. */
+    private fun restart(reason: String, limitMs: Long = RESTART_LIMIT_MS) {
+        if (!restarting.compareAndSet(false, true)) return
+        watch.restarted(android.os.SystemClock.elapsedRealtime())
+        app.brain.log("SWITCH", "$reason, перезапускаю VPN")
         app.brain.persist()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        setState(end)
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        scope.launch {
+            delay(limitMs)
+            // Android brings a service of this kind back by itself, and the VPN starts anew.
+            if (!done.get() && wasOn(this@AvtoShieldVpnService)) android.os.Process.killProcess(android.os.Process.myPid())
+        }
+        scope.launch(serial) {
+            try {
+                if (destroyed || tunInterface == null) return@launch
+                closeTunnel()
+                for (pause in longArrayOf(500, 3_000, 8_000)) {
+                    setState(VpnState.STARTING)
+                    delay(pause)
+                    if (destroyed || tunInterface != null || !wasOn(this@AvtoShieldVpnService)) return@launch
+                    if (runCatching { startVpn() }.isSuccess) return@launch
+                    closeTunnel()
+                }
+                app.brain.log("ERROR", "Перезапуск не удался")
+                shutdown(VpnState.ERROR)
+                stopSelf()
+            } finally {
+                done.set(true)
+                restarting.set(false)
+            }
+        }
+    }
+
+    /** Whether the network itself works. This application stays outside the tunnel, so it asks past it. */
+    private fun networkWorks(): Boolean = app.brain.settings.value.ruProbeUrls.take(3).any { url ->
+        runCatching {
+            val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            try {
+                c.connectTimeout = 4_000; c.readTimeout = 4_000; c.instanceFollowRedirects = false
+                c.responseCode in 200..499
+            } finally { c.disconnect() }
+        }.getOrDefault(false)
+    }
+
+    /** What applications have sent into the tunnel and got from it, in packets. Negative where Android does not tell. */
+    private fun tunnelPackets(): Pair<Long, Long> {
+        if (rootTunnel != null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return -1L to -1L
+        @Suppress("DEPRECATION")
+        val name = connectivityManager.allNetworks.firstNotNullOfOrNull { n ->
+            connectivityManager.getNetworkCapabilities(n)?.takeIf { it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) }
+                ?.let { connectivityManager.getLinkProperties(n)?.interfaceName }
+        } ?: return -1L to -1L
+        return android.net.TrafficStats.getTxPackets(name) to android.net.TrafficStats.getRxPackets(name)
+    }
+
+    private suspend fun watchTunnel() {
+        val power = getSystemService(android.os.PowerManager::class.java)
+        watch.forget()
+        var network = app.brain.networkId.value
+        var asked: kotlinx.coroutines.Deferred<Pair<Long, Long>>? = null
+        while (true) {
+            delay(TunnelWatch.LOOK_MS)
+            val current = app.brain.networkId.value
+            if (!power.isInteractive || current == "net:unknown" || current != network) {
+                network = current
+                watch.forget()
+                continue
+            }
+            // The core answers at once, or it hangs.
+            val answer = asked?.takeIf { !it.isCompleted } ?: scope.async { app.goCore.traffic() }.also { asked = it }
+            val bytes = kotlinx.coroutines.withTimeoutOrNull(10_000) { answer.await() }
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (bytes == null) {
+                // Its process ends anyway, there is no reason to wait long.
+                if (watch.mayRestart(now)) return restart("Ядро не отвечает", limitMs = 8_000L)
+                continue
+            }
+            val (packetsOut, packetsIn) = tunnelPackets()
+            if (watch.look(now, packetsOut, packetsIn, bytes.second, bytes.first) && networkWorks()) {
+                return restart("Связь через VPN зависла")
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -257,6 +394,8 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
     }
 
     override fun onRevoke() {
+        // Another VPN was turned on, or this one was turned off in the settings of Android: not to come back by itself.
+        prefs(this).edit().putBoolean("on", false).apply()
         stopSelf()
     }
 
@@ -360,6 +499,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
                     delay(30_000L)
                 }
             }
+            launch { watchTunnel() }
             var lastModeCheck = 0L
             var stable = 0
             var last = app.brain.networkId.value

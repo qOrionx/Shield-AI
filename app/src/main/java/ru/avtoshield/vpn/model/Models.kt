@@ -232,7 +232,8 @@ data class AppSettings(
     val rootNfqwsEnabled: Boolean = false,
     val nfqwsBinaryPath: String = "/data/local/tmp/nfqws",
     val nfqwsExtraPortsUdp: String = "9000:16000,50000:50100",
-    val autoStartOnBoot: Boolean = false,
+    /** After a reboot the VPN comes back if it was on. Not the old name: there "off" was saved for everybody. */
+    val startAfterBoot: Boolean = true,
     /** Root only: applications see an ordinary network, Android has no VPN. */
     val transparentMode: Boolean = false,
     val splitDnsEnabled: Boolean = true,

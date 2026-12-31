@@ -15,10 +15,11 @@ class StorageTest {
     @Test
     fun migratesAndRecovers(@TempDir dir: File) {
         val file = File(dir, "state")
-        file.writeText("""{"subscriptions":[{"id":"sub","name":"Home","url":"https://example.org/private"}],"settings":{"autoStartOnBoot":true}}""")
+        file.writeText("""{"subscriptions":[{"id":"sub","name":"Home","url":"https://example.org/private"}],"settings":{"autoStartOnBoot":false,"quicEnabled":false}}""")
         val store = JsonStore(file) { key }
         val state = store.load()
-        assertTrue(state.settings.autoStartOnBoot)
+        assertFalse(state.settings.quicEnabled)
+        assertTrue(state.settings.startAfterBoot, "on for everybody, whatever the old version has saved")
         assertTrue(state.settings.festiveHat)
         assertEquals("Home", state.subscriptions.single().name)
         assertFalse(file.readText().contains("private"))
