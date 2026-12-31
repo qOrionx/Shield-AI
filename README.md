@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/hero.jpg" alt="Щит AI: VPN, который включил и забыл. Главный экран и окно обновления" width="100%"></p>
+<p align="center"><img src="docs/hero.jpg" alt="Щит AI: VPN, который включил и забыл. Главный экран и истории о том, что нового" width="100%"></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Android-10%2B-34D399?logo=android&logoColor=white&labelColor=0D1117" alt="Android 10+">
