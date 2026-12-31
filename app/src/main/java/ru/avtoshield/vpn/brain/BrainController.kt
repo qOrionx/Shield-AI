@@ -132,6 +132,8 @@ class BrainController(
     private val statistics = AppStatistics()
     val appStates = statistics.states
 
+    /** Technical events for the reports: what, details, whether somebody could notice. No sites, applications or names of servers. */
+    @Volatile var report: (String, String, Boolean) -> Unit = { _, _, _ -> }
     private val diagnostics = Diagnostics()
     val logs = diagnostics.logs
 
@@ -264,6 +266,7 @@ class BrainController(
                 telemetryEvaluator.clear()
             }
             val dnsInfo = if (!localDns.isNullOrBlank()) ", DNS=$localDns" else ""
+            report("сеть", label + operatorName.let { if (it.isBlank()) "" else ", $it" } + ", IPv6 ${if (hasIpv6) "есть" else "нет"}", newNetId == "net:unknown")
             log("INFO", "Смена сети: $label ($newNetId$dnsInfo, IPv6=${if (hasIpv6) "да" else "нет"})")
             // Push updated LocalDNS/NetworkID/HasIPv6 into gVisor immediately before WL HTTP probes run.
             syncTunConfig()
@@ -498,6 +501,7 @@ class BrainController(
     /** 1-tap "Не грузит" button from notification or UI. */
     fun reportAppNotLoading(pkg: String = _lastActivePkg.value) {
         val target = pkg.ifBlank { log("INFO", "Сначала откройте нужное приложение"); return }
+        report("жалоба", "Нажали «Не грузит», путь: ${appStates.value[target]?.currentRoute ?: "неизвестен"}", true)
         val manual = rules.value[target]?.mode
         if (manual != null && manual != AppRuleMode.AUTO) {
             scope.launch { probeAndOptimizeApp(target, force = true) }
@@ -576,6 +580,7 @@ class BrainController(
         _networkMode.value = mode
         if (prev != mode) {
             log("WL", "Режим сети: $prev → $mode ($reason)")
+            report("режим", "$prev → $mode, ${diagnostics.clean(reason)}", false)
         }
         if (prev != mode) {
             health.reset()
@@ -680,6 +685,8 @@ class BrainController(
             if (netId == "net:unknown" || _servers.value.isEmpty()) return
             _huntStatus.value = "Ищу рабочий сервер..."
             log("WL", "Поиск рабочего сервера: $reason")
+            val silent = health.live(_servers.value).isEmpty()
+            val began = now
             val found = hunter.hunt(
                 _servers.value, whitelist = mode == NetworkMode.WHITELIST,
                 operator = operatorName, expired = refreshExpired(), first = lastGood[goodId()].orEmpty() + scoreMatrix.chosen,
@@ -687,6 +694,7 @@ class BrainController(
                 stillValid = { vpnRunning.value && netId == _networkId.value && mode == _networkMode.value },
                 onFirst = { useLiveServers() }
             )
+            report("поиск", "$reason, найдено рабочих: $found за ${(System.currentTimeMillis() - began) / 1000} с" + if (silent) ", до этого не работал ни один" else "", found == 0)
             if (netId != _networkId.value || mode != _networkMode.value) return
             // A bridge must be at hand before it is needed.
             val all = _servers.value
@@ -864,6 +872,7 @@ class BrainController(
             // A few [known] are enough to choose from until they get old, but the exit in use must be among them.
             if (list.isEmpty() || quick.count { health.speed(it.key) != null } >= known && steady.none { it in list }) return
             val words = ArrayList<String>()
+            val speeds = ArrayList<Int>()
             for (s in list) {
                 val wasLoaded = loadedServerCache.containsKey(s.key)
                 if (!ensureServerLoaded(s.key)) continue
@@ -875,10 +884,12 @@ class BrainController(
                     break
                 }
                 health.measured(s.key, kbps)
+                speeds += kbps
                 words += s.label + if (kbps > 0) " ${ServerHealth.speedWords(kbps)}" else " нет"
             }
             if (words.isEmpty()) return
             log("SWITCH", "Скорость серверов: ${words.joinToString(", ")}")
+            report("скорость", "Серверы, Мбит/с: " + speeds.joinToString(", ") { "%.1f".format(java.util.Locale.ROOT, it / 1000.0) }, false)
             // Unbroken connections are worth something, but not a download many times slower.
             val kept = health.cost(scoreMatrix.steady)
             val best = quick.filter { it.key != scoreMatrix.steady }.mapNotNull { health.cost(it.key) }.minOrNull()
@@ -985,6 +996,7 @@ class BrainController(
                 checkingAll = false
                 if (vpnRunning.value && netId == _networkId.value) {
                     val works = health.live(all)
+                    report("серверы", "Проверено ${all.size}: работают ${works.size}, через мосты ${works.count { health.isThrough(it.key) }}" + if (complete) "" else ", проверка прервана", works.isEmpty())
                     log("INFO", "Проверка ${all.size} серверов: работают ${works.size}, из них через другой сервер ${works.count { health.isThrough(it.key) }}" +
                         works.groupingBy { SubscriptionParser.kindName(it) }.eachCount().entries.sortedByDescending { it.value }
                             .joinToString("") { "; ${it.key}: ${it.value}" })
@@ -1092,6 +1104,7 @@ class BrainController(
                 health.fail(key)
                 health.touch(ev.error)
                 log("SWITCH", "Путь к серверу замолчал, соединения перешли на запасной")
+                report("сервер", "Путь к серверу замолчал, соединения перешли на запасной", false)
                 useLiveServers()
             }
             return
@@ -1129,6 +1142,7 @@ class BrainController(
         if (key == defaultVpnKey) {
             preferred = spare
             log("SWITCH", "Сервер замолчал, включён запасной")
+            report("сервер", "Сервер замолчал, включён запасной", false)
         }
         useLiveServers()
         if (key == scoreMatrix.steady) reviveSteady()
@@ -1214,6 +1228,7 @@ class BrainController(
                     if (lat == null) { markDead(s.key); continue }
                     val kind = if (ServerTag.BRIDGE in s.tags) "мост" else "запасной сервер"
                     log("SWITCH", "Сервер перестал отвечать, включён $kind ($lat мс)")
+                    report("сервер", "Сервер перестал отвечать, включён $kind, ответ за $lat мс", false)
                     preferred = s.key
                     break
                 }
@@ -1848,6 +1863,19 @@ class BrainController(
     }
 
     fun getDefaultVpnKey(): String = defaultVpnKey
+
+    /** The state at the moment of a problem, without names. */
+    fun stateWords(): String {
+        val all = _servers.value
+        val now = all.find { it.key == defaultVpnKey }
+        return listOf(
+            "сеть ${_networkLabel.value}" + operatorName.let { if (it.isBlank()) "" else " $it" },
+            "режим ${_networkMode.value}", "VPN ${connection.state.value}",
+            "серверов работает ${health.live(all).size} из ${all.size}",
+            if (now == null) "сервер не выбран" else "сервер ${SubscriptionParser.kindName(now)}" +
+                (if (health.isThrough(now.key)) " через мост" else "") + (health.latency(now.key)?.let { ", сайт за $it мс" } ?: ", не отвечает")
+        ).joinToString(", ")
+    }
 
     fun clearLogs() = diagnostics.clear()
 

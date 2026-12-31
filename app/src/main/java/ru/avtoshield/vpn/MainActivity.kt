@@ -70,6 +70,7 @@ class MainActivity : ComponentActivity() {
             val settings by vm.settings.collectAsState()
             AvtoShieldTheme(settings.theme) {
                 ru.avtoshield.vpn.ui.OfferDialog(vm)
+                ru.avtoshield.vpn.ui.InviteDialog(vm)
                 ru.avtoshield.vpn.ui.UpdateDialog((application as AvtoShieldApp).updates)
                 var tab by rememberSaveable { mutableIntStateOf(0) }
                 var page by rememberSaveable { mutableStateOf("") }

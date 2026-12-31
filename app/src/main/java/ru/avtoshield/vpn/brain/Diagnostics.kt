@@ -12,8 +12,9 @@ class Diagnostics {
 
     // Only keep local messages. Never include a URL, package ID or raw provider response.
     private val sensitive = Regex("""(?i)(?:\S+://\S+|\S+@\S+|[\w-]{12,}|[\w-]+(?:\.[\w-]+){1,}\S*|(?:token|key|id|hwid|password)\s*[:=]\s*\S+)""")
+    fun clean(message: String) = sensitive.replace(message.replace('\n', ' '), "…")
     fun record(level: String, message: String) {
-        val safe = sensitive.replace(message.replace('\n', ' '), "…").take(180)
+        val safe = clean(message).take(180)
         val entry = BrainLogEntry(System.currentTimeMillis(), level, "", safe)
         entries.update { (listOf(entry) + it).take(200) }
     }

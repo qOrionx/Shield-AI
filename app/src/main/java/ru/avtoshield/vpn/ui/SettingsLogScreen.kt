@@ -45,6 +45,7 @@ private const val MODEM = "modem"
 private const val EXPERT = "expert"
 private const val SPEEDUP = "speedup"
 private const val LOG = "log"
+private const val REPORTS = "reports"
 private const val SUBSCRIPTION = "subscription:"
 
 @Composable
@@ -54,6 +55,7 @@ fun SettingsLogScreen(vm: MainViewModel, page: String, open: (String) -> Unit) {
     val subs by vm.subscriptions.collectAsStateWithLifecycle()
     if (page == LOG) return LogPage(vm, back)
     if (page == SPEEDUP) return SpeedupPage(vm, back)
+    if (page == REPORTS) return ReportsPage(vm, back)
     key(page) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).imePadding().padding(horizontal = 16.dp).padding(top = 8.dp, bottom = 16.dp)) {
             when {
@@ -127,6 +129,8 @@ private fun MainPage(vm: MainViewModel, subs: List<SubscriptionConfig>, open: (S
                 note = if (update.checking) "Проверяю…" else update.error.ifBlank { if (update.checkedAt > 0 && update.found == null) "Стоит последняя версия" else "" })
         }
         Item("Журнал", icon = Icons.Rounded.Description, line = vm.updates.supported, arrow = true, onClick = { open(LOG) })
+        val reports by vm.reports.info.collectAsStateWithLifecycle()
+        if (reports.invited) Item("Отчёты о сбоях", icon = Icons.Rounded.BugReport, value = if (reports.on) "Включены" else "Выключены", arrow = true, onClick = { open(REPORTS) })
         Item("Щит AI ${BuildConfig.VERSION_NAME}", icon = Icons.Rounded.Info, note = "Открытый код. Основа: АвтоЩит", arrow = true, onClick = {
             runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, "https://github.com/qOrionx/Shield-AI".toUri())) }
         })

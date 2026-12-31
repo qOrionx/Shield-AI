@@ -13,7 +13,7 @@ import java.io.File
 class NewsTest {
     @Test fun `every point of this version has its own picture and a short title`() {
         val lines = Release.changes(File("src/main/res/raw/news.txt").readText()).map(NewsLine::of)
-        assertEquals(listOf(R.drawable.news_repair, R.drawable.news_revive, R.drawable.news_servers, R.drawable.news_start, R.drawable.news_look, R.drawable.news_notice),
+        assertEquals(listOf(R.drawable.news_repair, R.drawable.news_revive, R.drawable.news_servers, R.drawable.news_start, R.drawable.news_look, R.drawable.news_notice, R.drawable.news_bugs),
             lines.map { it.icon })
         assertTrue(lines.all { it.title.length <= 30 && it.text.isNotBlank() })
     }

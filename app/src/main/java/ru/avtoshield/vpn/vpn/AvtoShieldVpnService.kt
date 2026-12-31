@@ -146,6 +146,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         when (intent?.action) {
             ACTION_STOP -> {
                 prefs(this).edit().putBoolean("on", false).apply()
+                app.reports.note("выключен", "VPN выключили кнопкой")
                 Guard.disarm(this)
                 scope.launch(serial) { shutdown(); stopSelf(startId) }
                 return START_NOT_STICKY
@@ -153,6 +154,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
             ACTION_PAUSE -> scope.launch(serial) {
                 if (tunInterface == null) { if (!wasOn(this@AvtoShieldVpnService)) stopSelf(startId); return@launch }
                 app.brain.log("INFO", "Пауза VPN на время обновления")
+                app.reports.note("обновление", "Пауза VPN на время обновления")
                 closeTunnel()
                 setState(VpnState.STARTING)
                 updateNotification()
@@ -182,7 +184,8 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
                     try {
                         check(!app.brain.storageUnavailable)
                         startVpn()
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        app.reports.note("ошибка", "VPN не включился: " + place(e), problem = true)
                         app.brain.log("ERROR", "Подключение не удалось. Проверьте разрешение VPN и состояние сети.")
                         shutdown(VpnState.ERROR)
                         stopSelf(startId)
@@ -192,6 +195,10 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         }
         return START_STICKY
     }
+
+    /** Where it happened, without the message: it may name an address. */
+    private fun place(e: Throwable) = generateSequence(e) { it.cause }.take(3)
+        .joinToString("") { c -> "\n" + c.javaClass.name + c.stackTrace.take(8).joinToString("") { "\n  at $it" } }
 
     private fun setState(value: VpnState) {
         app.brain.connection.set(value)
@@ -212,6 +219,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
             RootTunnel.open(this, TUN_MTU)
         } catch (e: Exception) {
             app.brain.log("ERROR", "Прозрачный режим не включился (${e.message}), включаю обычный VPN")
+            app.reports.note("ошибка", "Прозрачный режим не включился: " + place(e), problem = true)
             check(prepare(this) == null)
             null
         }
@@ -236,6 +244,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         app.brain.setVpnRunning(true)
         setState(if (netInfo.id == "net:unknown") VpnState.RECOVERING else VpnState.ONLINE)
         app.brain.log("INFO", if (root != null) "VPN включён, прозрачный режим" else "VPN включён")
+        app.reports.note("включён", if (root != null) "VPN включён, прозрачный режим" else "VPN включён")
         updateNotification()
         registerNetworkWatcher()
         if (root != null) watchOtherVpn()
@@ -259,6 +268,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
                     delay(1_500)
                     if (otherVpnCallback !== callback || destroyed) return@launch
                     if (connectivityManager.getNetworkCapabilities(network) == null) return@launch
+                    app.reports.note("выключен", "Включён другой VPN, поэтому Щит выключился", problem = true)
                     app.brain.log("INFO", "Включён другой VPN: два сразу мешают друг другу, поэтому «Щит AI» выключается")
                     stopSelf()
                 }
@@ -324,6 +334,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
         if (!restarting.compareAndSet(false, true)) return
         watch.restarted(android.os.SystemClock.elapsedRealtime())
         app.brain.log("SWITCH", "$reason, перезапускаю VPN")
+        app.reports.note("завис", "$reason, VPN перезапускается сам", problem = true)
         app.brain.persist()
         val done = java.util.concurrent.atomic.AtomicBoolean(false)
         scope.launch {
@@ -342,6 +353,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
                     closeTunnel()
                 }
                 app.brain.log("ERROR", "Перезапуск не удался")
+                app.reports.note("ошибка", "Перезапуск не удался, VPN выключен", problem = true)
                 shutdown(VpnState.ERROR)
                 stopSelf()
             } finally {
@@ -415,6 +427,7 @@ class AvtoShieldVpnService : VpnService(), GoCoreNative.HostCallbacks {
     }
 
     override fun onRevoke() {
+        app.reports.note("выключен", "VPN забрал другой VPN или выключили в настройках телефона", problem = true)
         // Another VPN was turned on, or this one was turned off in the settings of Android: not to come back by itself.
         prefs(this).edit().putBoolean("on", false).apply()
         Guard.disarm(this)

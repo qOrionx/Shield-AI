@@ -142,7 +142,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Text shared by another application or taken from the clipboard. Nothing is added without a confirmation. */
     val offered = MutableStateFlow<ru.avtoshield.vpn.subscription.SharedText?>(null)
-    fun offer(text: String) { offered.value = ru.avtoshield.vpn.subscription.SharedText.find(text.take(2_000_000)) }
+    /** An invitation to send reports, waits for the consent of the owner of the phone. */
+    val invited = MutableStateFlow<ru.avtoshield.vpn.engine.ReportInvite?>(null)
+    val reports = app.reports
+
+    fun offer(text: String) {
+        ru.avtoshield.vpn.engine.ReportInvite.find(text.take(20_000))?.let { invited.value = it; return }
+        offered.value = ru.avtoshield.vpn.subscription.SharedText.find(text.take(2_000_000))
+    }
 
     suspend fun acceptOffer(found: ru.avtoshield.vpn.subscription.SharedText, name: String): String = withContext(Dispatchers.IO) {
         if (found.serverCount > 0) {

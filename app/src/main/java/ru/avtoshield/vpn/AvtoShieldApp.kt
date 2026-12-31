@@ -6,6 +6,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
+import kotlinx.coroutines.launch
 import ru.avtoshield.vpn.brain.BrainController
 import ru.avtoshield.vpn.data.JsonStore
 import ru.avtoshield.vpn.engine.GoCoreNative
@@ -23,6 +24,52 @@ class AvtoShieldApp : Application() {
         private set
 
     val updates by lazy { ru.avtoshield.vpn.engine.Updates(this) { brain.fetchText(it) } }
+
+    /** Technical events for the computer of the one who helps, only after the owner of the phone has agreed. */
+    val reports by lazy { ru.avtoshield.vpn.engine.Reports(this, { brain.fetchText(it) }, ::stateWords) }
+
+    private fun stateWords(): String {
+        val power = getSystemService(android.os.PowerManager::class.java)
+        val battery = getSystemService(android.os.BatteryManager::class.java)
+        val memory = android.app.ActivityManager.MemoryInfo().also { getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(it) }
+        val own = Runtime.getRuntime().let { it.totalMemory() - it.freeMemory() } + android.os.Debug.getNativeHeapAllocatedSize()
+        val lives = (android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()) / 60_000
+        fun yes(value: Boolean) = if (value) "да" else "нет"
+        return brain.stateWords() + ", батарея ${battery.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)} %, зарядка ${yes(battery.isCharging)}" +
+            ", экономия заряда ${yes(power.isPowerSaveMode)}, глубокий сон ${yes(power.isDeviceIdleMode)}, экран ${yes(power.isInteractive)}" +
+            ", работа в фоне ${yes(ru.avtoshield.vpn.vpn.BackgroundWork.allowed(this))}, память Щита ${own shr 20} МБ, свободно в телефоне ${memory.availMem shr 20} МБ" +
+            ", приложение живёт ${lives / 60} ч ${lives % 60} мин"
+    }
+
+    /** Watches how long the connection was away, and once an hour says that everything is well. */
+    private fun startReports(scope: kotlinx.coroutines.CoroutineScope) {
+        brain.report = { kind, text, problem -> reports.note(kind, text, problem) }
+        reports.pastEnds()
+        scope.launch {
+            var lostAt = 0L
+            brain.connection.state.collect { state ->
+                val now = android.os.SystemClock.elapsedRealtime()
+                when (state) {
+                    ru.avtoshield.vpn.vpn.VpnState.RECOVERING -> if (lostAt == 0L) lostAt = now
+                    ru.avtoshield.vpn.vpn.VpnState.ONLINE -> {
+                        val away = (now - lostAt) / 1000
+                        if (lostAt > 0 && away >= 3) reports.note("связь", "Связь вернулась через $away с", problem = away >= 30)
+                        lostAt = 0L
+                    }
+                    else -> lostAt = 0L
+                }
+            }
+        }
+        scope.launch {
+            var told = 0L
+            while (true) {
+                kotlinx.coroutines.delay(60_000)
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (brain.vpnRunning.value && (told == 0L || now - told >= 60 * 60_000)) { told = now; reports.note("состояние", stateWords()) }
+                reports.tick()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -43,8 +90,9 @@ class AvtoShieldApp : Application() {
             !getSystemService(android.net.ConnectivityManager::class.java).isActiveNetworkMetered && !power.isPowerSaveMode &&
                 (battery.isCharging || battery.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) > 40)
         }
-        ru.avtoshield.vpn.widget.WidgetUpdater.watch(this, kotlinx.coroutines.CoroutineScope(
-            kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default))
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        ru.avtoshield.vpn.widget.WidgetUpdater.watch(this, scope)
+        startReports(scope)
     }
 
     /**

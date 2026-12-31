@@ -37,7 +37,7 @@ internal data class NewsLine(val title: String, val text: String, @param:Drawabl
             "быстр|скорост" to R.drawable.news_speed,
             "сервер|подписк" to R.drawable.news_servers,
             "wi.?fi|сет[ьи]|интернет" to R.drawable.news_network,
-            "ошиб|исправ" to R.drawable.news_bugs,
+            "ошиб|исправ|отч[её]т" to R.drawable.news_bugs,
             "защит|безопас" to R.drawable.news_safe
         ).map { (words, icon) -> Regex(words, RegexOption.IGNORE_CASE) to icon }
 
